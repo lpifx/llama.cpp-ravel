@@ -41,10 +41,18 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Haiku")
     target_link_libraries(${TARGET} PUBLIC network)
 endif()
 
+# RMR-0.4 zero-dependency C++17 verifiable external memory engine (vendored for standalone builds)
+add_library(rmr STATIC ${PROJECT_SOURCE_DIR}/vendor/librmr/src/rmr_core.cpp)
+target_include_directories(rmr PUBLIC ${PROJECT_SOURCE_DIR}/vendor/librmr/include)
+target_compile_features(rmr PUBLIC cxx_std_17)
+if (BUILD_SHARED_LIBS)
+    set_target_properties(rmr PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endif()
+
 target_include_directories(${TARGET} PRIVATE ../mtmd)
 target_include_directories(${TARGET} PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(${TARGET} PUBLIC llama-common mtmd ${CMAKE_THREAD_LIBS_INIT})
-target_link_libraries(${TARGET} PRIVATE vendor::hash)
+target_link_libraries(${TARGET} PRIVATE vendor::hash rmr)
 
 # llama-server-impl: server logic, reusable by app
 

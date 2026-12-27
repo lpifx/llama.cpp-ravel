@@ -196,6 +196,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_BIENENELFE1,      "bienenelfe1"      },
     { LLM_ARCH_KOLIBRI1,         "kolibri1"         }, // old name of bienenelfe1, kept to load old GGUFs
     { LLM_ARCH_RICURSIVE,        "ricursive"        },
+    { LLM_ARCH_RAVEL,            "ravel"            },
     { LLM_ARCH_INKLING2,         "inkling2"         },
     { LLM_ARCH_INKLING2_LOOP,    "inkling2_loop"    },
     { LLM_ARCH_DOMYN_EDGE,       "domynedge"        },
@@ -442,6 +443,14 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_KDA_GATE_LOWER_BOUND, "%s.kda.gate_lower_bound" },
 
     { LLM_KV_WKV_HEAD_SIZE, "%s.wkv.head_size" },
+
+    { LLM_KV_RAVEL_LOOP_STEPS,     "ravel.loop_steps"     },
+    { LLM_KV_RAVEL_BLACKBOARD_DIM, "ravel.blackboard_dim" },
+    { LLM_KV_KVM_WINDOW_SIZE,      "kvm.window_size"      },
+    { LLM_KV_KVM_SINK_TOKENS,      "kvm.sink_tokens"      },
+    { LLM_KV_RMR_BRIDGE_LAYER,     "rmr.bridge_layer"     },
+    { LLM_KV_LEDGER_WINDOW_SIZE,   "ledger.window_size"   },
+    { LLM_KV_FOLIO_MAX_PAGES,      "folio.max_pages"      },
 
     { LLM_KV_POSNET_EMBEDDING_LENGTH, "%s.posnet.embedding_length" },
     { LLM_KV_POSNET_BLOCK_COUNT,      "%s.posnet.block_count"      },

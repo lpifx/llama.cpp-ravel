@@ -144,6 +144,12 @@ struct server_routes {
     server_http_context::handler_t post_systemone;
     server_http_context::handler_t get_lora_adapters;
     server_http_context::handler_t post_lora_adapters;
+    // RMR-0.4 online CBR memory & L0 verification endpoints
+    server_http_context::handler_t post_rmr_feedback;
+    server_http_context::handler_t post_rmr_retrieve;
+    server_http_context::handler_t get_rmr_stats;
+    // RAVEL-v0.7 live single-vector spherical feature steering endpoint
+    server_http_context::handler_t post_ravel_steer;
 
     // to be used in router mode
     json get_model_info() const;

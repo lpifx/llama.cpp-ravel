@@ -569,6 +569,337 @@ llama_kv_cache::kv_file_map::~kv_file_map() {
 #endif
 }
 
+//
+// Sublinear KVM + coherence-adaptive shrinkage radius r_opt (RAVEL-Blackboard v0.6 Sec 3.3)
+//
+
+void llama_kv_cache::kvm_configure(uint32_t max_clusters, uint32_t dim, float r0) {
+    kvm_max_clusters = max_clusters;
+    kvm_dim = dim;
+    kvm_r0 = r0;
+    kvm_clusters.clear();
+    kvm_clusters.reserve(max_clusters);
+    kvm_total_compressed = 0;
+}
+
+float llama_kv_cache::kvm_compute_r_opt(const float * mean_v, uint32_t dim, float sigma2_cluster, uint32_t m, float r0) {
+    if (!mean_v || dim == 0) {
+        return 0.0f;
+    }
+    double norm2 = 0.0;
+    for (uint32_t i = 0; i < dim; ++i) {
+        norm2 += (double) mean_v[i] * (double) mean_v[i];
+    }
+    const double eps = 1e-8;
+    const double mean_norm = std::sqrt(norm2);
+    if (m <= 1 || sigma2_cluster <= 0.0f) {
+        return r0;
+    }
+    const double denom = std::sqrt(norm2 + ((double) sigma2_cluster / (double) m) + eps);
+    return (float) ((double) r0 * (mean_norm / denom));
+}
+
+uint32_t llama_kv_cache::kvm_compress_evicted(const float * k_vec, const float * v_vec, uint32_t dim) {
+    if (!k_vec || !v_vec || dim == 0) {
+        return 0;
+    }
+    if (kvm_max_clusters == 0) {
+        const uint32_t default_cap = hparams.kvm_window_size > 0 ? std::max<uint32_t>(16u, hparams.kvm_window_size / 4u) : 64u;
+        kvm_configure(default_cap, dim, 1.0f);
+    }
+    const uint32_t d = std::min(dim, kvm_dim);
+    auto cosine_f = [](const float * a, const float * b, uint32_t n) -> float {
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (uint32_t i = 0; i < n; ++i) {
+            dot += (double) a[i] * (double) b[i];
+            na  += (double) a[i] * (double) a[i];
+            nb  += (double) b[i] * (double) b[i];
+        }
+        return (float) (dot / (std::sqrt(na) * std::sqrt(nb) + 1e-8));
+    };
+
+    int32_t best_idx = -1;
+    float best_sim = -2.0f;
+    for (uint32_t c = 0; c < (uint32_t) kvm_clusters.size(); ++c) {
+        const float sim = cosine_f(k_vec, kvm_clusters[c].key_mean.data(), d);
+        if (sim > best_sim) {
+            best_sim = sim;
+            best_idx = (int32_t) c;
+        }
+    }
+
+    // Create a new cluster if below capacity and not closely aligned
+    if (kvm_clusters.size() < kvm_max_clusters && (best_idx < 0 || best_sim < 0.80f)) {
+        kvm_cluster cl;
+        cl.count = 1;
+        cl.r0 = kvm_r0;
+        cl.m2 = 0.0f;
+        cl.key_mean.assign(k_vec, k_vec + d);
+        cl.val_mean.assign(v_vec, v_vec + d);
+        cl.val_adapt.resize(d);
+        double vnorm = 0.0;
+        for (uint32_t i = 0; i < d; ++i) vnorm += (double) v_vec[i] * (double) v_vec[i];
+        vnorm = std::sqrt(vnorm) + 1e-8;
+        for (uint32_t i = 0; i < d; ++i) cl.val_adapt[i] = (float) ((double) kvm_r0 * (double) v_vec[i] / vnorm);
+        kvm_clusters.push_back(std::move(cl));
+        ++kvm_total_compressed;
+        return (uint32_t) (kvm_clusters.size() - 1);
+    }
+
+    // Online Welford vector mean & total variance update on matched cluster
+    kvm_cluster & cl = kvm_clusters[(size_t) best_idx];
+    const uint32_t m_new = cl.count + 1;
+    const float inv_m = 1.0f / (float) m_new;
+    double delta_dot_delta2 = 0.0;
+    for (uint32_t i = 0; i < d; ++i) {
+        const float dk = k_vec[i] - cl.key_mean[i];
+        cl.key_mean[i] += dk * inv_m;
+        const float dv1 = v_vec[i] - cl.val_mean[i];
+        cl.val_mean[i] += dv1 * inv_m;
+        const float dv2 = v_vec[i] - cl.val_mean[i];
+        delta_dot_delta2 += (double) dv1 * (double) dv2;
+    }
+    cl.count = m_new;
+    cl.m2 += (float) std::max(0.0, delta_dot_delta2);
+    const float sigma2_cluster = (cl.count > 1) ? (cl.m2 / (float) cl.count) : 0.0f;
+    const float r_opt = kvm_compute_r_opt(cl.val_mean.data(), d, sigma2_cluster, cl.count, cl.r0);
+
+    double mean_norm = 0.0;
+    for (uint32_t i = 0; i < d; ++i) mean_norm += (double) cl.val_mean[i] * (double) cl.val_mean[i];
+    mean_norm = std::sqrt(mean_norm) + 1e-8;
+    const float scale = (float) ((double) r_opt / mean_norm);
+    for (uint32_t i = 0; i < d; ++i) {
+        cl.val_adapt[i] = cl.val_mean[i] * scale;
+    }
+    ++kvm_total_compressed;
+    return (uint32_t) best_idx;
+}
+
+//
+// Ledger Last-Occurrence Permanent KV Deletion + Folio SSD-Backed Sparse KV Archive
+//
+
+void llama_kv_cache::ledger_configure(uint32_t window_size, uint32_t sink_tokens) {
+    ledger_window = window_size;
+    ledger_sinks  = sink_tokens;
+    ledger_last_pos.clear();
+    ledger_pos_to_tok.clear();
+    ledger_permanently_deleted = 0;
+}
+
+uint32_t llama_kv_cache::ledger_on_token(
+        llama_seq_id seq_id, llama_pos pos, llama_token tok,
+        const float * k_vec, const float * v_vec, uint32_t kv_dim) {
+    if (ledger_window == 0) {
+        return 0;
+    }
+    uint32_t deleted_now = 0;
+    const int64_t tok_key = ((int64_t) seq_id << 32) | (uint32_t) tok;
+    const int64_t pos_key = ((int64_t) seq_id << 32) | (uint32_t) pos;
+
+    auto it = ledger_last_pos.find(tok_key);
+    if (it != ledger_last_pos.end()) {
+        const llama_pos prev = it->second;
+        if (prev >= (llama_pos) ledger_sinks && (pos - prev) > (llama_pos) ledger_window) {
+            // Permanent KV deletion: older occurrence exited local window AND token recurred
+            seq_rm(seq_id, prev, prev + 1);
+            ledger_pos_to_tok.erase(((int64_t) seq_id << 32) | (uint32_t) prev);
+            ++ledger_permanently_deleted;
+            ++deleted_now;
+        }
+    }
+    ledger_last_pos[tok_key] = pos;
+    ledger_pos_to_tok[pos_key] = tok;
+
+    // Evict token exiting local sliding window if a newer occurrence already exists
+    const llama_pos boundary = pos - (llama_pos) ledger_window - 1;
+    if (boundary >= (llama_pos) ledger_sinks) {
+        const int64_t bkey = ((int64_t) seq_id << 32) | (uint32_t) boundary;
+        auto bit = ledger_pos_to_tok.find(bkey);
+        if (bit != ledger_pos_to_tok.end()) {
+            const int64_t btok_key = ((int64_t) seq_id << 32) | (uint32_t) bit->second;
+            auto lit = ledger_last_pos.find(btok_key);
+            if (lit != ledger_last_pos.end() && lit->second != boundary) {
+                seq_rm(seq_id, boundary, boundary + 1);
+                ledger_pos_to_tok.erase(bit);
+                ++ledger_permanently_deleted;
+                ++deleted_now;
+            }
+        }
+    }
+
+    // Archive cold KV vector pair to Folio SSD store if open
+    if (folio_fd >= 0 && k_vec && v_vec && kv_dim > 0) {
+        folio_append_kv(pos, k_vec, v_vec, kv_dim);
+    }
+    return deleted_now;
+}
+
+static uint32_t folio_sign_hash(const float * vec, uint32_t dim, uint32_t n_buckets = 4096) {
+    uint32_t h = 0;
+    const uint32_t bits = std::min<uint32_t>(12u, dim);
+    for (uint32_t b = 0; b < bits; ++b) {
+        double acc = 0.0;
+        for (uint32_t i = b; i < dim; i += bits) {
+            acc += (i & 1u) ? -(double) vec[i] : (double) vec[i];
+        }
+        if (acc >= 0.0) h |= (1u << b);
+    }
+    return h % n_buckets;
+}
+
+bool llama_kv_cache::folio_open_archive(const char * path, uint32_t kv_dim, uint32_t page_tokens, uint32_t max_fetch_pages) {
+    folio_close_archive();
+    if (!path || !path[0] || kv_dim == 0) return false;
+#if !defined(_WIN32)
+    folio_fd = ::open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (folio_fd < 0) return false;
+#else
+    return false;
+#endif
+    folio_kv_dim = kv_dim;
+    folio_page_tokens = std::max<uint32_t>(1u, page_tokens);
+    folio_max_fetch_pages = std::max<uint32_t>(1u, std::min<uint32_t>(4u, max_fetch_pages));
+    folio_n_records = 0;
+    folio_total_bytes_read = 0;
+    folio_buckets.clear();
+    return true;
+}
+
+void llama_kv_cache::folio_close_archive() {
+#if !defined(_WIN32)
+    if (folio_fd >= 0) {
+        ::close(folio_fd);
+        folio_fd = -1;
+    }
+#endif
+    folio_buckets.clear();
+}
+
+uint64_t llama_kv_cache::folio_append_kv(llama_pos /*pos*/, const float * k_vec, const float * v_vec, uint32_t kv_dim) {
+#if !defined(_WIN32)
+    if (folio_fd < 0 || !k_vec || !v_vec || kv_dim == 0) return 0;
+    const uint32_t d = std::min(kv_dim, folio_kv_dim);
+    std::vector<uint16_t> packed(2 * folio_kv_dim, 0);
+    for (uint32_t i = 0; i < d; ++i) {
+        packed[i]                = ggml_fp32_to_fp16(k_vec[i]);
+        packed[folio_kv_dim + i] = ggml_fp32_to_fp16(v_vec[i]);
+    }
+    const size_t rec_bytes = packed.size() * sizeof(uint16_t);
+    const off_t off = (off_t) (folio_n_records * rec_bytes);
+    if (::pwrite(folio_fd, packed.data(), rec_bytes, off) != (ssize_t) rec_bytes) {
+        return folio_n_records;
+    }
+    const uint32_t b1 = folio_sign_hash(k_vec, d);
+    const uint32_t b2 = (b1 ^ 0x5A5u) % 4096u;
+    for (uint32_t b : { b1, b2 }) {
+        auto & lst = folio_buckets[b];
+        lst.push_back(folio_n_records);
+        if (lst.size() > 32) lst.erase(lst.begin());
+    }
+    return folio_n_records++;
+#else
+    return 0;
+#endif
+}
+
+uint32_t llama_kv_cache::folio_sparse_fetch(
+        const float * q_vec, uint32_t kv_dim,
+        std::vector<float> & out_k, std::vector<float> & out_v, uint64_t * bytes_read_out) {
+    out_k.clear();
+    out_v.clear();
+    if (bytes_read_out) *bytes_read_out = 0;
+#if !defined(_WIN32)
+    if (folio_fd < 0 || !q_vec || kv_dim == 0 || folio_n_records == 0) return 0;
+    const uint32_t d = std::min(kv_dim, folio_kv_dim);
+    const uint32_t b1 = folio_sign_hash(q_vec, d);
+    const uint32_t b2 = (b1 ^ 0x5A5u) % 4096u;
+
+    std::vector<uint64_t> page_ids;
+    for (uint32_t b : { b1, b2 }) {
+        auto it = folio_buckets.find(b);
+        if (it == folio_buckets.end()) continue;
+        for (auto rit = it->second.rbegin(); rit != it->second.rend(); ++rit) {
+            const uint64_t pid = (*rit) / folio_page_tokens;
+            if (std::find(page_ids.begin(), page_ids.end(), pid) == page_ids.end()) {
+                page_ids.push_back(pid);
+                if (page_ids.size() >= folio_max_fetch_pages) break;
+            }
+        }
+        if (page_ids.size() >= folio_max_fetch_pages) break;
+    }
+
+    const size_t rec_bytes = 2 * folio_kv_dim * sizeof(uint16_t);
+    uint64_t step_bytes = 0;
+    uint32_t n_loaded = 0;
+    for (uint64_t pid : page_ids) {
+        const uint64_t start_rec = pid * folio_page_tokens;
+        if (start_rec >= folio_n_records) continue;
+        const uint32_t n_valid = (uint32_t) std::min<uint64_t>(folio_page_tokens, folio_n_records - start_rec);
+        std::vector<uint16_t> raw(n_valid * 2 * folio_kv_dim);
+        const ssize_t nread = ::pread(folio_fd, raw.data(), n_valid * rec_bytes, (off_t) (start_rec * rec_bytes));
+        if (nread <= 0) continue;
+        step_bytes += (uint64_t) nread;
+        for (uint32_t r = 0; r < n_valid; ++r) {
+            const uint16_t * rp = raw.data() + (size_t) r * 2 * folio_kv_dim;
+            for (uint32_t i = 0; i < folio_kv_dim; ++i) {
+                out_k.push_back(ggml_fp16_to_fp32(rp[i]));
+                out_v.push_back(ggml_fp16_to_fp32(rp[folio_kv_dim + i]));
+            }
+            ++n_loaded;
+        }
+    }
+    folio_total_bytes_read += step_bytes;
+    if (bytes_read_out) *bytes_read_out = step_bytes;
+    return n_loaded;
+#else
+    return 0;
+#endif
+}
+
+//
+// EMA Slot Encoding (MathBrain): O(1) per-step transcendental decay beta_k = exp(-ln(2)/h_k)
+//
+
+void llama_kv_cache::ema_slot_configure(uint32_t num_scales, float h_min, float h_max) {
+    ema_num_scales = std::max<uint32_t>(1u, num_scales);
+    ema_log_betas.resize(ema_num_scales);
+    ema_last_pos.clear();
+    ema_slot_q.clear();
+    const double lo = std::log10(std::max<double>(1.0, h_min));
+    const double hi = std::log10(std::max<double>(h_min + 1.0, h_max));
+    const double ln2 = std::log(2.0);
+    for (uint32_t k = 0; k < ema_num_scales; ++k) {
+        const double frac = (ema_num_scales > 1) ? ((double) k / (double) (ema_num_scales - 1)) : 0.0;
+        const double hk = std::pow(10.0, lo + frac * (hi - lo));
+        ema_log_betas[k] = -ln2 / hk;
+    }
+}
+
+void llama_kv_cache::ema_slot_step(llama_seq_id seq_id, llama_pos pos, llama_token tok, std::vector<float> & out_ema) {
+    if (ema_num_scales == 0) {
+        ema_slot_configure(16, 2.0f, 1000.0f);
+    }
+    out_ema.assign(ema_num_scales, 0.0f);
+    const int64_t key = ((int64_t) seq_id << 32) | (uint32_t) tok;
+    auto & q = ema_slot_q[key];
+    if (q.size() != ema_num_scales) {
+        q.assign(ema_num_scales, 0.0);
+    }
+    auto it = ema_last_pos.find(key);
+    if (it != ema_last_pos.end() && pos > it->second) {
+        const double dt = (double) (pos - it->second);
+        for (uint32_t k = 0; k < ema_num_scales; ++k) {
+            q[k] *= std::exp(ema_log_betas[k] * dt);
+        }
+    }
+    for (uint32_t k = 0; k < ema_num_scales; ++k) {
+        out_ema[k] = (float) std::log1p(q[k]);
+        q[k] += 1.0;
+    }
+    ema_last_pos[key] = pos;
+}
+
 bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {

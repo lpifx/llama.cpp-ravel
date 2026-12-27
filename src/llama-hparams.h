@@ -469,6 +469,15 @@ struct llama_hparams {
     std::array<float, LLAMA_MAX_LAYERS> swiglu_clamp_shexp; // shared expert
     std::array<float, LLAMA_MAX_LAYERS> swiglu_clamp;       // dense FFN
 
+    // RAVEL-Blackboard / KVM r_opt / RMR-0.4 / Ledger / Folio v0.6 metadata (safe defaults for standard GGUFs)
+    uint32_t ravel_loop_steps     = 1;
+    uint32_t ravel_blackboard_dim = 0;
+    uint32_t kvm_window_size      = 0;
+    uint32_t kvm_sink_tokens      = 4;
+    int32_t  rmr_bridge_layer     = -1;
+    uint32_t ledger_window_size   = 0;
+    uint32_t folio_max_pages      = 4;
+
     // this value n_pattern means that every nth layer is dense (i.e. non-SWA)
     // dense_first means whether the pattern is start with a dense layer
     // note that if n_pattern == 0, all layers are SWA

@@ -24,6 +24,7 @@
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "base64.hpp"
+#include "rmr.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -46,6 +47,46 @@
 #endif
 
 constexpr int HTTP_POLLING_SECONDS = 1;
+
+static rmr_ctx * server_get_rmr_ctx() {
+    static std::shared_ptr<rmr_ctx> s_rmr = []() {
+        const char * env_path = std::getenv("LLAMA_RMR_DB");
+        std::string db_path = (env_path && env_path[0]) ? std::string(env_path)
+                                                        : std::string("/media/data/RMR-newAI/rmr_store/default_rmr");
+        try {
+            std::filesystem::path p(db_path);
+            if (p.has_parent_path()) {
+                std::filesystem::create_directories(p.parent_path());
+            }
+        } catch (...) {}
+        rmr_config cfg = rmr_default_config();
+        rmr_ctx * raw = rmr_open(db_path.c_str(), cfg);
+        return std::shared_ptr<rmr_ctx>(raw, [](rmr_ctx * c) { if (c) rmr_close(c); });
+    }();
+    return s_rmr.get();
+}
+
+static rmr_authority_level parse_rmr_authority(const std::string & s) {
+    if (s == "L0" || s == "l0" || s == "verifier" || s == "0") return RMR_AUTH_L0_VERIFIER;
+    if (s == "L1" || s == "l1" || s == "user"     || s == "1") return RMR_AUTH_L1_USER;
+    return RMR_AUTH_L2_MODEL;
+}
+
+static json rmr_stats_to_json(const rmr_stats & st) {
+    return json {
+        { "epoch",             st.epoch },
+        { "active_slots",      st.active_slots },
+        { "max_slots",         st.max_slots },
+        { "staging_count",     st.staging_count },
+        { "active_edges",      st.active_edges },
+        { "l0_verified_slots", st.l0_verified_slots },
+        { "max_row_sum_dmax",  st.max_row_sum_dmax },
+        { "effective_kappa",   st.effective_kappa },
+        { "wal_entries",       st.wal_entries },
+        { "total_queries",     st.total_queries },
+        { "need_verify_count", st.need_verify_count },
+    };
+}
 
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
@@ -1167,6 +1208,10 @@ public:
 
     void reset_metrics_bucket() {
         metrics.reset_bucket();
+    }
+
+    llama_context * get_ctx_tgt() const {
+        return ctx_tgt;
     }
 
 private:
@@ -6505,6 +6550,60 @@ void server_routes::init_routes() {
         auto res = create_response();
         std::vector<raw_buffer> files;
         json body = json::parse(req.body);
+
+        // RMR-0.4 online VSA + CBR retrieval injection (Phase 1 zero-retrain loop)
+        const bool rmr_inject = json_value(body, "rmr_inject", true);
+        const std::string rmr_ctx_tag = json_value(body, "rmr_context", std::string("default"));
+        if (rmr_inject && body.contains("messages") && body["messages"].is_array()) {
+            std::string last_user_text;
+            for (auto it = body["messages"].rbegin(); it != body["messages"].rend(); ++it) {
+                if (it->is_object() && json_value(*it, "role", std::string()) == "user") {
+                    if (it->contains("content") && (*it)["content"].is_string()) {
+                        last_user_text = (*it)["content"].get<std::string>();
+                    }
+                    break;
+                }
+            }
+            if (!last_user_text.empty()) {
+                if (rmr_ctx * rmr = server_get_rmr_ctx()) {
+                    const int32_t dim = 128;
+                    std::vector<float> q_sem(dim, 0.0f), q_ctx(dim, 0.0f);
+                    rmr_encode_text_vec(last_user_text.c_str(), q_sem.data(), dim);
+                    rmr_encode_text_vec(rmr_ctx_tag.c_str(), q_ctx.data(), dim);
+                    rmr_query_result qres = rmr_retrieve(rmr, q_sem.data(), q_ctx.data(), 4);
+                    std::string injected;
+                    if (qres.cbr_context && qres.cbr_context[0] != '\0') {
+                        injected += qres.cbr_context;
+                    }
+                    if (qres.need_verify && json_value(body, "rmr_warn_verify", false)) {
+                        injected += "\n[RMR-0.4 NEED_VERIFY] Memory uncertainty is high (sigma=" +
+                                    std::to_string(qres.weighted_sigma) + ", max_sim=" +
+                                    std::to_string(qres.max_sim) +
+                                    "). Verify against source code or tests before asserting.\n";
+                    }
+                    rmr_free_result(&qres);
+                    if (!injected.empty()) {
+                        auto & msgs = body["messages"];
+                        if (!msgs.empty() && msgs[0].is_object() &&
+                            json_value(msgs[0], "role", std::string()) == "system" &&
+                            msgs[0].contains("content") && msgs[0]["content"].is_string()) {
+                            msgs[0]["content"] = msgs[0]["content"].get<std::string>() + "\n\n" + injected;
+                        } else {
+                            json new_msgs = json::array();
+                            new_msgs.push_back(json { { "role", "system" }, { "content", injected } });
+                            for (const auto & m : msgs) {
+                                new_msgs.push_back(m);
+                            }
+                            msgs = std::move(new_msgs);
+                        }
+                    }
+                }
+            }
+        }
+        body.erase("rmr_inject");
+        body.erase("rmr_context");
+        body.erase("rmr_warn_verify");
+
         common_chat_session session;
         json body_parsed = oaicompat_chat_params_parse(
             ctx_server.vocab,
@@ -6993,6 +7092,229 @@ void server_routes::init_routes() {
         SRV_DBG("%s\n", "Request converted: OpenAI Speech -> TTS");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         return handle_tts_impl(req, std::move(body));
+    };
+
+    this->get_rmr_stats = [this](const server_http_req &) {
+        auto res = create_response(true);
+        rmr_ctx * rmr = server_get_rmr_ctx();
+        if (!rmr) {
+            res->error(format_error_response("RMR engine unavailable", ERROR_TYPE_SERVER));
+            return res;
+        }
+        res->ok(rmr_stats_to_json(rmr_get_stats(rmr)));
+        return res;
+    };
+
+    this->post_rmr_retrieve = [this](const server_http_req & req) {
+        auto res = create_response(true);
+        rmr_ctx * rmr = server_get_rmr_ctx();
+        if (!rmr) {
+            res->error(format_error_response("RMR engine unavailable", ERROR_TYPE_SERVER));
+            return res;
+        }
+        const json body = json::parse(req.body);
+        const std::string query   = json_value(body, "query", std::string());
+        const std::string ctx_tag = json_value(body, "context_tag", std::string("default"));
+        const int32_t top_k       = json_value(body, "top_k", 4);
+        const int32_t dim = 128;
+        std::vector<float> q_sem(dim, 0.0f), q_ctx(dim, 0.0f);
+        rmr_encode_text_vec(query.c_str(), q_sem.data(), dim);
+        rmr_encode_text_vec(ctx_tag.c_str(), q_ctx.data(), dim);
+        rmr_query_result qres = rmr_retrieve(rmr, q_sem.data(), q_ctx.data(), top_k);
+
+        json hits = json::array();
+        for (int32_t i = 0; i < qres.n_hits; ++i) {
+            const auto & h = qres.hits[i];
+            hits.push_back(json {
+                { "slot_id",           h.slot_id },
+                { "similarity",        h.similarity },
+                { "weight",            h.weight },
+                { "confidence_c",      h.confidence_c },
+                { "uncertainty_sigma", h.uncertainty_sigma },
+                { "utility_u",         h.utility_u },
+                { "authority",         h.authority },
+                { "hop",               h.hop },
+            });
+        }
+        json out = {
+            { "snapshot_epoch", qres.snapshot_epoch },
+            { "weighted_sigma", qres.weighted_sigma },
+            { "max_sim",        qres.max_sim },
+            { "conflict_score", qres.conflict_score },
+            { "need_verify",    qres.need_verify },
+            { "cbr_context",    qres.cbr_context ? std::string(qres.cbr_context) : std::string() },
+            { "hits",           hits },
+        };
+        rmr_free_result(&qres);
+        res->ok(out);
+        return res;
+    };
+
+    this->post_rmr_feedback = [this](const server_http_req & req) {
+        auto res = create_response(true);
+        rmr_ctx * rmr = server_get_rmr_ctx();
+        if (!rmr) {
+            res->error(format_error_response("RMR engine unavailable", ERROR_TYPE_SERVER));
+            return res;
+        }
+        const json body = json::parse(req.body);
+        const std::string action   = json_value(body, "action", std::string("store_cbr"));
+        const std::string auth_str = json_value(body, "authority", std::string("L0"));
+        const rmr_authority_level auth = parse_rmr_authority(auth_str);
+
+        if (action == "rollback") {
+            const uint64_t target_epoch = body.value("target_epoch", (uint64_t) 0);
+            const int32_t rc = rmr_rollback_to_epoch(rmr, target_epoch);
+            res->ok(json { { "ok", rc == 0 }, { "rc", rc }, { "stats", rmr_stats_to_json(rmr_get_stats(rmr)) } });
+            return res;
+        }
+
+        const int32_t dim = 128;
+        std::vector<float> q_sem(dim, 0.0f), q_ctx(dim, 0.0f);
+        rmr_event ev {};
+        ev.authority = auth;
+
+        if (action == "correct") {
+            ev.type = RMR_EVENT_CORRECTION;
+            ev.slot_id = body.value("slot_id", -1);
+            ev.edge_weight = body.value("severity", 0.6f);
+        } else if (action == "link") {
+            ev.type = RMR_EVENT_LINK_EDGE;
+            ev.slot_id = body.value("src_slot_id", -1);
+            ev.dst_slot_id = body.value("dst_slot_id", -1);
+            ev.edge_weight = body.value("weight", 0.7f);
+            const std::string rel = json_value(body, "rel", std::string("supports"));
+            if (rel == "contradicts") ev.edge_rel = RMR_REL_CONTRADICTS;
+            else if (rel == "supersedes") ev.edge_rel = RMR_REL_SUPERSEDES;
+            else if (rel == "co_occurs") ev.edge_rel = RMR_REL_CO_OCCURS;
+            else ev.edge_rel = RMR_REL_SUPPORTS;
+        } else {
+            // Default: store_cbr
+            const std::string sig     = json_value(body, "error_signature", std::string());
+            const std::string cause   = json_value(body, "root_cause", std::string());
+            const std::string diff    = json_value(body, "verified_diff", std::string());
+            const std::string srcf    = json_value(body, "source_file", std::string());
+            const std::string summary = json_value(body, "summary", std::string());
+            const std::string ctx_tag = json_value(body, "context_tag", std::string("default"));
+            const std::string sem_txt = sig + " " + summary;
+            rmr_encode_text_vec(sem_txt.c_str(), q_sem.data(), dim);
+            rmr_encode_text_vec(ctx_tag.c_str(), q_ctx.data(), dim);
+
+            ev.type = RMR_EVENT_CBR_STORE;
+            ev.q_sem = q_sem.data();
+            ev.q_ctx = q_ctx.data();
+            ev.utility_delta = body.value("utility_delta", 0.85f);
+            ev.has_cbr = true;
+            std::snprintf(ev.cbr.error_signature, sizeof(ev.cbr.error_signature), "%s", sig.c_str());
+            std::snprintf(ev.cbr.root_cause,      sizeof(ev.cbr.root_cause),      "%s", cause.c_str());
+            std::snprintf(ev.cbr.verified_diff,   sizeof(ev.cbr.verified_diff),   "%s", diff.c_str());
+            std::snprintf(ev.cbr.source_file,     sizeof(ev.cbr.source_file),     "%s", srcf.c_str());
+            std::snprintf(ev.cbr.summary,         sizeof(ev.cbr.summary),         "%s", summary.c_str());
+        }
+
+        const int32_t rc = rmr_commit_event(rmr, &ev);
+        res->ok(json {
+            { "ok",      rc >= 0 },
+            { "slot_id", rc },
+            { "stats",   rmr_stats_to_json(rmr_get_stats(rmr)) },
+        });
+        return res;
+    };
+
+    this->post_ravel_steer = [this](const server_http_req & req) {
+        auto res = create_response(true);
+        const json body = json::parse(req.body);
+        const float strength      = body.value("strength", 0.0f);
+        const float max_angle_tan = body.value("max_angle_tan", 0.45f);
+        const float r_opt         = body.value("r_opt", 0.96f);
+
+        const llama_model * model = ctx_server.model_tgt;
+        llama_context * lctx = ctx_server.get_ctx_tgt();
+        if (!model || !lctx) {
+            res->error(format_error_response("Model context not loaded", ERROR_TYPE_UNAVAILABLE));
+            return res;
+        }
+
+        const int32_t n_embd  = llama_model_n_embd(model);
+        const int32_t n_layer = llama_model_n_layer(model);
+        int32_t il_start = body.value("layer_start", std::max<int32_t>(1, n_layer / 2));
+        int32_t il_end   = body.value("layer_end",   il_start);
+        il_start = std::max<int32_t>(1, std::min<int32_t>(il_start, n_layer - 1));
+        il_end   = std::max<int32_t>(il_start, std::min<int32_t>(il_end, n_layer - 1));
+        const int32_t n_steered = std::max<int32_t>(1, il_end - il_start + 1);
+
+        if (std::fabs(strength) < 1e-6f || !body.contains("vector") || !body["vector"].is_array() || body["vector"].empty()) {
+            // Clear active steering vector cleanly (returns to exact baseline)
+            const int32_t rc = llama_set_adapter_cvec(lctx, nullptr, 0, n_embd, il_start, il_end);
+            res->ok(json {
+                { "ok", rc == 0 },
+                { "active", false },
+                { "beta", 0.0f },
+                { "n_embd", n_embd },
+                { "layer_start", il_start },
+                { "layer_end", il_end },
+            });
+            return res;
+        }
+
+        // Normalize input feature vector to unit RMS so spherical tangent beta = tanh(s)*max_angle*r_opt is exact!
+        std::vector<float> v_dir(n_embd, 0.0f);
+        const auto & arr = body["vector"];
+        const size_t n_copy = std::min<size_t>(arr.size(), (size_t) n_embd);
+        double sq_sum = 0.0;
+        for (size_t i = 0; i < n_copy; ++i) {
+            v_dir[i] = arr[i].get<float>();
+            sq_sum += (double) v_dir[i] * (double) v_dir[i];
+        }
+        const float rms = (float) std::sqrt(sq_sum / (double) std::max<int32_t>(1, n_embd) + 1e-8);
+        const std::string mode = json_value(body, "mode", std::string("dual_stream_uncapped"));
+        const bool is_naive = (mode == "naive_linear");
+        const bool is_bounded = (mode == "spherical_bounded" || mode == "ravel_spherical");
+        const bool is_dual = (mode == "dual_stream_uncapped");
+        const float naive_layer_rms = body.value("naive_layer_rms", 1.06f);
+#if !defined(_WIN32)
+        setenv("LLAMA_RAVEL_NAIVE_CVEC", is_naive ? "1" : "0", 1);
+        setenv("LLAMA_RAVEL_STEER_MODE", mode.c_str(), 1);
+#endif
+        float beta = 0.0f;
+        if (is_naive) {
+            // Raw unbounded linear clamping: h' = h + alpha * v_rms (no norm preservation, no cap)
+            beta = (strength * naive_layer_rms) / (float) n_steered;
+        } else if (is_bounded) {
+            // Optional explicit safety envelope (opt-in only, never forced silently)
+            beta = (std::tanh(strength) * max_angle_tan * r_opt) / (float) n_steered;
+        } else if (is_dual) {
+            // Honest uncapped RAVEL Dual-Stream steering: ZERO tanh cap, preserves h1 bit-exact!
+            beta = (strength * r_opt) / (float) n_steered;
+        } else {
+            // Honest uncapped 1-stream spherical norm-preserving steering: ZERO tanh cap!
+            beta = (strength * r_opt) / (float) n_steered;
+        }
+        for (int32_t i = 0; i < n_embd; ++i) {
+            v_dir[i] = (v_dir[i] / rms) * beta;
+        }
+
+        // Broadcast single feature vector across [1 .. n_layer-1] (llama_set_adapter_cvec indexes 1..n_layer-1)
+        const int32_t n_cvec_layers = std::max<int32_t>(1, n_layer - 1);
+        std::vector<float> buf((size_t) n_embd * (size_t) n_cvec_layers, 0.0f);
+        for (int32_t l = 0; l < n_cvec_layers; ++l) {
+            std::memcpy(buf.data() + (size_t) l * n_embd, v_dir.data(), (size_t) n_embd * sizeof(float));
+        }
+
+        const int32_t rc = llama_set_adapter_cvec(lctx, buf.data(), buf.size(), n_embd, il_start, il_end);
+        res->ok(json {
+            { "ok", rc == 0 },
+            { "active", true },
+            { "mode", mode },
+            { "strength", strength },
+            { "beta", beta },
+            { "bounded_tanh", is_bounded },
+            { "norm_preserving", !is_naive },
+            { "n_embd", n_embd },
+            { "layer_start", il_start },
+            { "layer_end", il_end },
+        });
+        return res;
     };
 
     this->post_systemone = [this](const server_http_req & req) {

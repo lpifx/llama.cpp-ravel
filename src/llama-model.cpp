@@ -310,6 +310,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_laguna(params);
         case LLM_ARCH_RICURSIVE:
             return new llama_model_ricursive(params);
+        case LLM_ARCH_RAVEL:
+            return new llama_model_ravel(params);
         case LLM_ARCH_ERNIE4_5:
             return new llama_model_ernie4_5(params);
         case LLM_ARCH_ERNIE4_5_MOE:
@@ -1662,6 +1664,21 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     ml.get_key_or_arr(LLM_KV_EXPERT_USED_COUNT, hparams.n_expert_used_arr, hparams.n_layer_all, false);
     ml.get_key(LLM_KV_EXPERT_GROUP_COUNT,      hparams.n_expert_groups, false);
     ml.get_key(LLM_KV_EXPERT_GROUP_USED_COUNT, hparams.n_group_used,    false);
+
+    // RAVEL-Blackboard / KVM r_opt / RMR-0.4 / Ledger / Folio optional GGUF metadata
+    ml.get_key(LLM_KV_RAVEL_LOOP_STEPS,        hparams.ravel_loop_steps,     false);
+    ml.get_key(LLM_KV_RAVEL_BLACKBOARD_DIM,    hparams.ravel_blackboard_dim, false);
+    ml.get_key(LLM_KV_KVM_WINDOW_SIZE,         hparams.kvm_window_size,      false);
+    ml.get_key(LLM_KV_KVM_SINK_TOKENS,         hparams.kvm_sink_tokens,      false);
+    ml.get_key(LLM_KV_RMR_BRIDGE_LAYER,        hparams.rmr_bridge_layer,     false);
+    ml.get_key(LLM_KV_LEDGER_WINDOW_SIZE,      hparams.ledger_window_size,   false);
+    ml.get_key(LLM_KV_FOLIO_MAX_PAGES,         hparams.folio_max_pages,      false);
+    if (hparams.ravel_loop_steps > 1 || hparams.kvm_window_size > 0 || hparams.rmr_bridge_layer >= 0 || hparams.ledger_window_size > 0) {
+        LLAMA_LOG_INFO("%s: RAVEL/Ledger/Folio/RMR metadata active: loop_steps=%u, blackboard_dim=%u, kvm_window=%u, kvm_sinks=%u, ledger_window=%u, folio_max_pages=%u, rmr_bridge_layer=%d\n",
+                __func__, hparams.ravel_loop_steps, hparams.ravel_blackboard_dim,
+                hparams.kvm_window_size, hparams.kvm_sink_tokens,
+                hparams.ledger_window_size, hparams.folio_max_pages, hparams.rmr_bridge_layer);
+    }
 
     if (arch == LLM_ARCH_HUNYUAN_VL || arch == LLM_ARCH_HUNYUAN_DENSE) {
         if (hparams.n_expert <= 1) {
@@ -3564,6 +3581,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_LLADA_MOE:
         case LLM_ARCH_RND1:
         case LLM_ARCH_RICURSIVE:
+        case LLM_ARCH_RAVEL:
         case LLM_ARCH_OLMO2:
         case LLM_ARCH_OLMOE:
         case LLM_ARCH_PHI2:

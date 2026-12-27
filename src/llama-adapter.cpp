@@ -24,7 +24,37 @@ ggml_tensor * llama_adapter_cvec::tensor_for(int il) const {
 ggml_tensor * llama_adapter_cvec::apply_to(ggml_context * ctx, ggml_tensor * cur, int  il) const {
     ggml_tensor * layer_dir = tensor_for(il);
     if (layer_dir != nullptr) {
-        cur = ggml_add(ctx, cur, layer_dir);
+        const char * mode_env  = std::getenv("LLAMA_RAVEL_STEER_MODE");
+        const char * naive_env = std::getenv("LLAMA_RAVEL_NAIVE_CVEC");
+        const bool is_naive = (naive_env && naive_env[0] == '1') || (mode_env && std::strcmp(mode_env, "naive_linear") == 0);
+        const bool is_dual  = (mode_env && std::strcmp(mode_env, "dual_stream_uncapped") == 0);
+
+        if (is_naive) {
+            cur = ggml_add(ctx, cur, layer_dir);
+        } else if (is_dual && cur->ne[0] >= 2 && cur->ne[0] % 2 == 0) {
+            // RAVEL Dual-Stream Anti-Collapse Steering (ZERO tanh cap):
+            // Preserves companion stream h1 bit-exact and applies exact hypersphere rotation to h2.
+            const int64_t half = cur->ne[0] / 2;
+            ggml_tensor * h1   = ggml_view_2d(ctx, cur, half, cur->ne[1], cur->nb[1], 0);
+            ggml_tensor * h2   = ggml_view_2d(ctx, cur, half, cur->ne[1], cur->nb[1], (size_t) half * cur->nb[0]);
+            ggml_tensor * d2   = ggml_view_1d(ctx, layer_dir, half, (size_t) half * layer_dir->nb[0]);
+            ggml_tensor * h2_u = ggml_rms_norm(ctx, h2, 1e-6f);
+            ggml_tensor * s2   = ggml_add(ctx, h2_u, d2);
+            ggml_tensor * o2_u = ggml_rms_norm(ctx, s2, 1e-6f);
+            ggml_tensor * rms2 = ggml_sqrt(ctx, ggml_mean(ctx, ggml_sqr(ctx, h2)));
+            ggml_tensor * h2_n = ggml_mul(ctx, o2_u, rms2);
+            cur = ggml_concat(ctx, h1, h2_n, 0);
+        } else {
+            // Single-stream Spherical Norm-Preserving Feature Steering:
+            // Guarantees ||h'||_2 == ||h||_2 per token.
+            ggml_tensor * cur_unit = ggml_rms_norm(ctx, cur, 1e-6f);
+            ggml_tensor * steered  = ggml_add(ctx, cur_unit, layer_dir);
+            ggml_tensor * out_unit = ggml_rms_norm(ctx, steered, 1e-6f);
+            ggml_tensor * sq       = ggml_sqr(ctx, cur);
+            ggml_tensor * ms       = ggml_mean(ctx, sq);
+            ggml_tensor * rms      = ggml_sqrt(ctx, ms);
+            cur = ggml_mul(ctx, out_unit, rms);
+        }
     }
 
     return cur;

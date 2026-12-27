@@ -1350,6 +1350,22 @@ struct llm_graph_context {
     // tok_scale: applied to token rows only
     ggml_tensor * build_inp_embd(ggml_tensor * tok_embd, float tok_scale = 1.0f) const;
 
+    // RAVEL-Blackboard & RMR-0.4 graph mount points (v0.6 Sec 3.1, 3.2, 9.2)
+    // Zero-initialized residual sentinel gate: h' = h + tanh(gamma) * W_o * rmr_v_in
+    ggml_tensor * build_rmr_bridge(
+            ggml_tensor * cur,
+            ggml_tensor * rmr_v_in,
+            ggml_tensor * w_o,
+            float         gamma) const;
+
+    // Gated multiplicative loop step: u = W_u h, g = silu(W_g c), h' = h + W_o(u * g)
+    ggml_tensor * build_ravel_gated_loop_step(
+            ggml_tensor * h,
+            ggml_tensor * ctx_cond,
+            ggml_tensor * w_u,
+            ggml_tensor * w_g,
+            ggml_tensor * w_o) const;
+
     // the state input of an MTP graph: rows of the h_nextn device buffer of ctx_state_src (see llama_set_ctx_state_src()),
     // or uploaded from ubatch.embd_state
     ggml_tensor * build_inp_embd_state(llm_graph_input_embd_h * inp, int64_t n_embd_state) const;

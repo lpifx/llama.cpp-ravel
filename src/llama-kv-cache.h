@@ -123,7 +123,7 @@ public:
                  const char *   mmap_dir = nullptr,
         const layer_filter_cb & filter_mmap = nullptr);
 
-    ~llama_kv_cache() = default;
+    ~llama_kv_cache() { folio_close_archive(); }
 
     // the K/V of layer il are in the file-backed host buffer
     bool layer_in_file(int32_t il) const { return kv_file_layers.count(il) > 0; }
@@ -168,6 +168,73 @@ public:
 
     //
     // llama_kv_cache specific API
+
+    // Sublinear KVM + coherence-adaptive shrinkage radius r_opt (RAVEL-Blackboard v0.6 Sec 3.3)
+    struct kvm_cluster {
+        uint32_t           count = 0;       // m_c
+        float              r0    = 1.0f;    // target reference norm
+        float              m2    = 0.0f;    // Welford sum of squared vector deviations
+        std::vector<float> key_mean;        // centroid key
+        std::vector<float> val_mean;        // centroid value bar_v
+        std::vector<float> val_adapt;       // r_opt-shrunk value hat_v_adapt
+    };
+
+    void kvm_configure(uint32_t max_clusters, uint32_t dim, float r0 = 1.0f);
+    // Compress an evicted (k, v) vector pair into the nearest cosine cluster using adaptive r_opt shrinkage
+    uint32_t kvm_compress_evicted(const float * k_vec, const float * v_vec, uint32_t dim);
+    uint32_t kvm_num_clusters() const { return (uint32_t) kvm_clusters.size(); }
+    uint64_t kvm_evicted_total() const { return kvm_total_compressed; }
+    static float kvm_compute_r_opt(const float * mean_v, uint32_t dim, float sigma2_cluster, uint32_t m, float r0 = 1.0f);
+
+    // Ledger Last-Occurrence Permanent KV Deletion (github.com/Mr-Skeleton-Max/Ledger)
+    // + Folio SSD-Backed Sparse KV Page Archive (DOI: 10.5281/zenodo.25587950)
+    void     ledger_configure(uint32_t window_size, uint32_t sink_tokens = 4);
+    uint32_t ledger_on_token(llama_seq_id seq_id, llama_pos pos, llama_token tok,
+                             const float * k_vec = nullptr, const float * v_vec = nullptr, uint32_t kv_dim = 0);
+    uint64_t ledger_deleted_total() const { return ledger_permanently_deleted; }
+
+    bool     folio_open_archive(const char * path, uint32_t kv_dim, uint32_t page_tokens = 16, uint32_t max_fetch_pages = 4);
+    void     folio_close_archive();
+    uint64_t folio_append_kv(llama_pos pos, const float * k_vec, const float * v_vec, uint32_t kv_dim);
+    uint32_t folio_sparse_fetch(const float * q_vec, uint32_t kv_dim,
+                                std::vector<float> & out_k, std::vector<float> & out_v, uint64_t * bytes_read_out = nullptr);
+    uint64_t folio_archived_count() const { return folio_n_records; }
+    uint64_t folio_bytes_read_total() const { return folio_total_bytes_read; }
+
+    // EMA Slot Encoding (MathBrain / Mr-Skeleton-Max): O(1) transcendental-decay per-token EMA
+    void     ema_slot_configure(uint32_t num_scales = 16, float h_min = 2.0f, float h_max = 1000.0f);
+    void     ema_slot_step(llama_seq_id seq_id, llama_pos pos, llama_token tok, std::vector<float> & out_ema);
+    uint64_t ema_active_slots() const { return (uint64_t) ema_slot_q.size(); }
+
+private:
+    uint32_t                 kvm_max_clusters = 0;
+    uint32_t                 kvm_dim = 0;
+    float                    kvm_r0 = 1.0f;
+    uint64_t                 kvm_total_compressed = 0;
+    std::vector<kvm_cluster> kvm_clusters;
+
+    // Ledger state: per-sequence token last-occurrence table & permanent deletion counter
+    uint32_t                                                    ledger_window = 0;
+    uint32_t                                                    ledger_sinks  = 4;
+    uint64_t                                                    ledger_permanently_deleted = 0;
+    std::unordered_map<int64_t, llama_pos>                      ledger_last_pos;    // (seq_id<<32 | tok) -> pos
+    std::unordered_map<int64_t, llama_token>                    ledger_pos_to_tok;  // (seq_id<<32 | pos) -> tok
+
+    // Folio SSD-backed sparse KV page archive state (pread/pwrite bounded <= 80 KiB/step)
+    int                                                         folio_fd = -1;
+    uint32_t                                                    folio_kv_dim = 0;
+    uint32_t                                                    folio_page_tokens = 16;
+    uint32_t                                                    folio_max_fetch_pages = 4;
+    uint64_t                                                    folio_n_records = 0;
+    uint64_t                                                    folio_total_bytes_read = 0;
+    std::unordered_map<uint32_t, std::vector<uint64_t>>         folio_buckets;
+
+    // EMA Slot Encoding state: lazy O(1) sparse transcendental decay per (seq, tok)
+    uint32_t                                                    ema_num_scales = 0;
+    std::vector<double>                                         ema_log_betas;
+    std::unordered_map<int64_t, llama_pos>                      ema_last_pos;
+    std::unordered_map<int64_t, std::vector<double>>            ema_slot_q;
+public:
     //
 
     uint32_t get_size()     const;

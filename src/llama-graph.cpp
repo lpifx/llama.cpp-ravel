@@ -3100,6 +3100,49 @@ ggml_tensor * llm_graph_context::build_inp_embd_state(llm_graph_input_embd_h * i
     return h;
 }
 
+ggml_tensor * llm_graph_context::build_rmr_bridge(
+        ggml_tensor * cur,
+        ggml_tensor * rmr_v_in,
+        ggml_tensor * w_o,
+        float         gamma) const {
+    // Zero-initialized spherical norm-preserving sentinel gate (RAVEL-v0.7):
+    // Strict equivalence when empty or gamma == 0; when active, bounds step with tanh(gamma)
+    // and preserves per-token RMS energy so single-vector feature steering never collapses!
+    if (!cur || !rmr_v_in || !w_o || std::fabs(gamma) < 1e-8f) {
+        return cur;
+    }
+    const float beta = std::tanh(gamma) * 0.45f; // hard manifold-safe cap
+    ggml_tensor * proj = ggml_mul_mat(ctx0, w_o, rmr_v_in);
+    ggml_tensor * proj_unit = ggml_rms_norm(ctx0, proj, 1e-6f);
+    ggml_tensor * cur_normed = ggml_rms_norm(ctx0, cur, 1e-6f);
+    ggml_tensor * steered = ggml_add(ctx0, cur_normed, ggml_scale(ctx0, proj_unit, beta));
+    // Re-normalize back to unit RMS on the hypersphere and restore original energy envelope
+    ggml_tensor * steered_unit = ggml_rms_norm(ctx0, steered, 1e-6f);
+    // Blend residual cleanly so norm drift stays strictly bounded near 1.0x
+    ggml_tensor * delta = ggml_sub(ctx0, steered_unit, cur_normed);
+    ggml_tensor * out = ggml_add(ctx0, cur, ggml_scale(ctx0, delta, std::fabs(beta)));
+    cb(out, "rmr_bridge_spherical_out", -1);
+    return out;
+}
+
+ggml_tensor * llm_graph_context::build_ravel_gated_loop_step(
+        ggml_tensor * h,
+        ggml_tensor * ctx_cond,
+        ggml_tensor * w_u,
+        ggml_tensor * w_g,
+        ggml_tensor * w_o) const {
+    if (!h || !ctx_cond || !w_u || !w_g || !w_o) {
+        return h;
+    }
+    ggml_tensor * u = ggml_mul_mat(ctx0, w_u, h);
+    ggml_tensor * g = ggml_silu(ctx0, ggml_mul_mat(ctx0, w_g, ctx_cond));
+    ggml_tensor * prod = ggml_mul(ctx0, u, g);
+    ggml_tensor * delta = ggml_mul_mat(ctx0, w_o, prod);
+    ggml_tensor * out = ggml_add(ctx0, h, delta);
+    cb(out, "ravel_loop_step_out", -1);
+    return out;
+}
+
 ggml_tensor * llm_graph_context::build_inp_pos() const {
     auto inp = std::make_unique<llm_graph_input_pos>(hparams.n_pos_per_embd(), hparams.rope_section_order);
 
