@@ -1668,6 +1668,9 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     // RAVEL-Blackboard / KVM r_opt / RMR-0.4 / Ledger / Folio optional GGUF metadata
     ml.get_key(LLM_KV_RAVEL_LOOP_STEPS,        hparams.ravel_loop_steps,     false);
     ml.get_key(LLM_KV_RAVEL_BLACKBOARD_DIM,    hparams.ravel_blackboard_dim, false);
+    ml.get_key(LLM_KV_RAVEL_REV_ALPHA,         hparams.ravel_rev_alpha,      false);
+    ml.get_key(LLM_KV_RAVEL_REV_GAMMA,         hparams.ravel_rev_gamma,      false);
+    ml.get_key(LLM_KV_RAVEL_USE_KQ_NORM,       hparams.ravel_use_kq_norm,    false);
     ml.get_key(LLM_KV_KVM_WINDOW_SIZE,         hparams.kvm_window_size,      false);
     ml.get_key(LLM_KV_KVM_SINK_TOKENS,         hparams.kvm_sink_tokens,      false);
     ml.get_key(LLM_KV_RMR_BRIDGE_LAYER,        hparams.rmr_bridge_layer,     false);

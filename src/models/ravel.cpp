@@ -14,17 +14,19 @@ void llama_model_ravel::load_arch_hparams(llama_model_loader & ml) {
     if (hparams.f_norm_rms_eps <= 0.0f) {
         hparams.f_norm_rms_eps = 1e-6f;
     }
-    hparams.use_kq_norm = true;
+    hparams.use_kq_norm = hparams.ravel_use_kq_norm;
     if (hparams.ravel_loop_steps == 0) {
         hparams.ravel_loop_steps = 1;
     }
     type = LLM_TYPE_UNKNOWN;
-    LLAMA_LOG_INFO("%s: loaded native LLM_ARCH_RAVEL (logical_layers=%u, loop_steps=%u, phys_layers=%u, blackboard_dim=%u, kvm_win=%u, ledger_win=%u)\n",
+    LLAMA_LOG_INFO("%s: loaded native LLM_ARCH_RAVEL (logical_layers=%u, loop_steps=%u, phys_layers=%u, rev_alpha=%.3f, rev_gamma=%.3f, kq_norm=%d, kvm_win=%u, ledger_win=%u)\n",
             __func__,
             hparams.n_layer_all,
             hparams.ravel_loop_steps,
             std::max<uint32_t>(1u, hparams.n_layer_all / std::max<uint32_t>(1u, hparams.ravel_loop_steps)),
-            hparams.ravel_blackboard_dim,
+            hparams.ravel_rev_alpha,
+            hparams.ravel_rev_gamma,
+            (int) hparams.use_kq_norm,
             hparams.kvm_window_size,
             hparams.ledger_window_size);
 }
@@ -74,7 +76,8 @@ llama_model_ravel::graph::graph(const llm_graph_params & params) : llm_graph_con
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
-    const float rev_alpha = 1.0f / sqrtf(float(std::max<int>(1, n_layer)));
+    const float rev_alpha = hparams.ravel_rev_alpha > 0.0f ? hparams.ravel_rev_alpha : 1.0f / sqrtf(float(std::max<int>(1, n_layer)));
+    const float rev_gamma = hparams.ravel_rev_gamma;
 
     // Reversible dual-stream state (x1, x2) initialized from token embeddings
     ggml_tensor * x1 = inp0;
@@ -83,13 +86,15 @@ llama_model_ravel::graph::graph(const llm_graph_params & params) : llm_graph_con
     for (int il = 0; il < n_layer; ++il) {
         res->t_layer_inp[il] = x2;
 
-        // 1. Reversible Attention Branch: y1 = x1 + alpha * Attn(RMSNorm(x2))
+        // 1. Reversible Attention Branch: y1 = (1-g)*x1 + g*x2 + alpha * Attn(RMSNorm(x2))
         ggml_tensor * cur = build_norm(x2, model.layers[il].attn_norm, NULL, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
         {
             auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur, n_embd_head, n_head, n_head_kv, il);
-            Qcur = ggml_rms_norm(ctx0, Qcur, hparams.f_norm_rms_eps);
-            Kcur = ggml_rms_norm(ctx0, Kcur, hparams.f_norm_rms_eps);
+            if (hparams.use_kq_norm) {
+                Qcur = ggml_rms_norm(ctx0, Qcur, hparams.f_norm_rms_eps);
+                Kcur = ggml_rms_norm(ctx0, Kcur, hparams.f_norm_rms_eps);
+            }
             Qcur = build_rope(Qcur, inp_pos, il);
             Kcur = build_rope(Kcur, inp_pos, il);
             cb(Qcur, "Qcur", il);
@@ -108,10 +113,13 @@ llama_model_ravel::graph::graph(const llm_graph_params & params) : llm_graph_con
             x2  = ggml_get_rows(ctx0, x2,  inp_out_ids);
         }
 
-        ggml_tensor * y1 = ggml_add(ctx0, x1, ggml_scale(ctx0, cur, rev_alpha));
+        ggml_tensor * base1 = (rev_gamma > 0.0f)
+            ? ggml_add(ctx0, ggml_scale(ctx0, x1, 1.0f - rev_gamma), ggml_scale(ctx0, x2, rev_gamma))
+            : x1;
+        ggml_tensor * y1 = ggml_add(ctx0, base1, (rev_alpha == 1.0f) ? cur : ggml_scale(ctx0, cur, rev_alpha));
         cb(y1, "rev_y1", il);
 
-        // 2. Reversible SwiGLU FFN Branch: y2 = x2 + alpha * FFN(RMSNorm(y1))
+        // 2. Reversible SwiGLU FFN Branch: y2 = (1-g)*x2 + g*y1 + alpha * FFN(RMSNorm(y1))
         cur = build_norm(y1, model.layers[il].ffn_norm, NULL, LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
 
@@ -122,7 +130,10 @@ llama_model_ravel::graph::graph(const llm_graph_params & params) : llm_graph_con
                 NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
         cb(cur, "ffn_out", il);
 
-        ggml_tensor * y2 = ggml_add(ctx0, x2, ggml_scale(ctx0, cur, rev_alpha));
+        ggml_tensor * base2 = (rev_gamma > 0.0f)
+            ? ggml_add(ctx0, ggml_scale(ctx0, x2, 1.0f - rev_gamma), ggml_scale(ctx0, y1, rev_gamma))
+            : x2;
+        ggml_tensor * y2 = ggml_add(ctx0, base2, (rev_alpha == 1.0f) ? cur : ggml_scale(ctx0, cur, rev_alpha));
         y2 = build_cvec(y2, il);
         cb(y2, "rev_y2", il);
 
@@ -130,8 +141,8 @@ llama_model_ravel::graph::graph(const llm_graph_params & params) : llm_graph_con
         x2 = y2;
     }
 
-    // Merge reversible streams: h = 0.5 * (x1 + x2) -> RMSNorm -> Tied lm_head
-    ggml_tensor * cur = ggml_scale(ctx0, ggml_add(ctx0, x1, x2), 0.5f);
+    // Merge reversible streams: x2 (for affine dual-stream) or 0.5*(x1+x2) (for pure additive) -> RMSNorm -> lm_head
+    ggml_tensor * cur = (rev_gamma > 0.0f) ? x2 : ggml_scale(ctx0, ggml_add(ctx0, x1, x2), 0.5f);
     cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
     cb(cur, "result_norm", -1);
     res->t_embd = cur;

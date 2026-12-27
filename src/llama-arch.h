@@ -448,9 +448,12 @@ enum llm_kv {
 
     LLM_KV_WKV_HEAD_SIZE,
 
-    // RAVEL-Blackboard / KVM r_opt / RMR-0.4 / Ledger / Folio metadata keys (v0.6)
+    // RAVEL-Blackboard / KVM r_opt / RMR-0.4 / Ledger / Folio metadata keys (v0.7)
     LLM_KV_RAVEL_LOOP_STEPS,
     LLM_KV_RAVEL_BLACKBOARD_DIM,
+    LLM_KV_RAVEL_REV_ALPHA,
+    LLM_KV_RAVEL_REV_GAMMA,
+    LLM_KV_RAVEL_USE_KQ_NORM,
     LLM_KV_KVM_WINDOW_SIZE,
     LLM_KV_KVM_SINK_TOKENS,
     LLM_KV_RMR_BRIDGE_LAYER,

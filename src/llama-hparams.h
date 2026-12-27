@@ -469,9 +469,12 @@ struct llama_hparams {
     std::array<float, LLAMA_MAX_LAYERS> swiglu_clamp_shexp; // shared expert
     std::array<float, LLAMA_MAX_LAYERS> swiglu_clamp;       // dense FFN
 
-    // RAVEL-Blackboard / KVM r_opt / RMR-0.4 / Ledger / Folio v0.6 metadata (safe defaults for standard GGUFs)
+    // RAVEL-Blackboard / KVM r_opt / RMR-0.4 / Ledger / Folio v0.7 metadata (safe defaults for standard GGUFs)
     uint32_t ravel_loop_steps     = 1;
     uint32_t ravel_blackboard_dim = 0;
+    float    ravel_rev_alpha      = 0.0f; // 0 => default 1/sqrt(n_layer)
+    float    ravel_rev_gamma      = 0.0f; // 0 => pure additive; (0,1) => invertible affine dual-stream
+    bool     ravel_use_kq_norm    = true;
     uint32_t kvm_window_size      = 0;
     uint32_t kvm_sink_tokens      = 4;
     int32_t  rmr_bridge_layer     = -1;

@@ -446,6 +446,9 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
 
     { LLM_KV_RAVEL_LOOP_STEPS,     "ravel.loop_steps"     },
     { LLM_KV_RAVEL_BLACKBOARD_DIM, "ravel.blackboard_dim" },
+    { LLM_KV_RAVEL_REV_ALPHA,      "ravel.rev_alpha"      },
+    { LLM_KV_RAVEL_REV_GAMMA,      "ravel.rev_gamma"      },
+    { LLM_KV_RAVEL_USE_KQ_NORM,    "ravel.use_kq_norm"    },
     { LLM_KV_KVM_WINDOW_SIZE,      "kvm.window_size"      },
     { LLM_KV_KVM_SINK_TOKENS,      "kvm.sink_tokens"      },
     { LLM_KV_RMR_BRIDGE_LAYER,     "rmr.bridge_layer"     },
