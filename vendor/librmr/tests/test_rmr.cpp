@@ -146,20 +146,111 @@ int main() {
     std::printf("[Test 5] WAL rollback restored s1 C=%.3f (expected %.3f)\n", c1_rolled, c1_before);
     assert(std::fabs(c1_rolled - c1_before) < 1e-3f);
 
-    // 7. Test Subsystem I orthogonal projection step
+    // 7. Test Subsystem I auditable Theorem 1 + Theorem 2 step
     std::vector<float> g_cur(dim, 0.0f), g_ret(dim, 0.0f);
     g_cur[0] = -1.0f; g_cur[1] = 1.0f;
-    g_ret[0] = 1.0f;  g_ret[1] = 0.0f; // chi < 0 along dim 0
-    rmr_event sub1 {};
-    sub1.type = RMR_EVENT_SUBSYS1_STEP;
-    sub1.authority = RMR_AUTH_L1_USER;
-    sub1.slot_id = s1;
-    sub1.v_val = g_cur.data();
-    sub1.v_ret_grad = g_ret.data();
-    sub1.utility_delta = 0.5f;
-    assert(rmr_commit_event(ctx, &sub1) == s1);
+    g_ret[0] = 1.0f;  g_ret[1] = 0.0f; // chi_before = -1.0 < 0 along dim 0
+    rmr_subsys1_report rep1 = rmr_subsystem1_step(ctx, s1, g_cur.data(), g_ret.data(), 0.9f, 2.0f, 0.5f, RMR_AUTH_L1_USER);
+    std::printf("[Test 6] Subsystem I (Thm 1+2): rc=%d, p_i=%.3f, chi %.3f -> %.6f, 2nd_order_bound=%.6f\n",
+                rep1.rc, rep1.plasticity_p_i, rep1.chi_before, rep1.chi_after, rep1.second_order_bound);
+    assert(rep1.rc == s1);
+    assert(rep1.chi_before < -0.9f);
+    assert(std::fabs(rep1.chi_after) < 1e-4f);
+    assert(rep1.second_order_bound >= 0.0f);
+    // L2 model cannot overwrite L0 verified slot s0 via Subsystem I
+    rmr_subsys1_report rep_blocked = rmr_subsystem1_step(ctx, s0, g_cur.data(), g_ret.data(), 1.0f, 1.0f, 0.0f, RMR_AUTH_L2_MODEL);
+    assert(rep_blocked.rc == -2);
 
     rmr_close(ctx);
-    std::printf("ALL librmr TESTS PASSED!\n");
+
+    // 8. Test Proposition 1: Zero-Reencoding Anchor Procrustes Alignment in SO(d) under 1.50 rad Rotation Drift!
+    const char * proc_base = "/tmp/test_rmr_procrustes_db";
+    std::remove("/tmp/test_rmr_procrustes_db.rmr");
+    std::remove("/tmp/test_rmr_procrustes_db.rmr.wal");
+    rmr_config pcfg = rmr_default_config();
+    pcfg.dim = 32;
+    pcfg.max_slots = 64;
+    rmr_ctx * pctx = rmr_open(proc_base, pcfg);
+    assert(pctx != nullptr);
+
+    const int32_t pd = 32;
+    const int32_t n_mem = 8;
+    const int32_t n_anc = 48;
+    std::vector<float> p_ctx_vec(pd, 0.0f);
+    rmr_encode_text_vec("repo:ravel_procrustes", p_ctx_vec.data(), pd);
+
+    // Deterministic synthetic 2x2 block rotation of 1.50 rad in SO(32)
+    const float theta = 1.50f;
+    const float ct = std::cos(theta), st = std::sin(theta);
+    auto rotate_150 = [&](const std::vector<float> & in) {
+        std::vector<float> out(pd, 0.0f);
+        for (int32_t k = 0; k < pd; k += 2) {
+            out[k]     =  ct * in[k] + st * in[k + 1];
+            out[k + 1] = -st * in[k] + ct * in[k + 1];
+        }
+        return out;
+    };
+
+    std::vector<std::vector<float>> orig_keys(n_mem, std::vector<float>(pd));
+    std::vector<int32_t> slot_ids(n_mem);
+    for (int32_t m = 0; m < n_mem; ++m) {
+        std::string label = "fact_key_unique_entity_" + std::to_string(m * 97 + 13);
+        rmr_encode_text_vec(label.c_str(), orig_keys[m].data(), pd);
+        rmr_event oe {};
+        oe.type = RMR_EVENT_OBSERVE;
+        oe.authority = RMR_AUTH_L0_VERIFIER;
+        oe.q_sem = orig_keys[m].data();
+        oe.q_ctx = p_ctx_vec.data();
+        oe.v_val = orig_keys[m].data();
+        slot_ids[m] = rmr_commit_event(pctx, &oe);
+        assert(slot_ids[m] >= 0);
+    }
+
+    // Before Procrustes: query with 1.50 rad drifted keys
+    int hits_before = 0;
+    for (int32_t m = 0; m < n_mem; ++m) {
+        auto drifted = rotate_150(orig_keys[m]);
+        rmr_query_result qr = rmr_retrieve(pctx, drifted.data(), p_ctx_vec.data(), 1);
+        if (qr.n_hits > 0 && qr.hits[0].slot_id == slot_ids[m] && qr.hits[0].similarity > 0.7f) {
+            ++hits_before;
+        }
+        rmr_free_result(&qr);
+    }
+
+    // Build 48 anchor pairs (A_0, A_t = A_0 * R)
+    std::vector<float> A0(n_anc * pd), At(n_anc * pd);
+    for (int32_t a = 0; a < n_anc; ++a) {
+        std::vector<float> v(pd);
+        std::string al = "anchor_point_basis_" + std::to_string(a * 31 + 7);
+        rmr_encode_text_vec(al.c_str(), v.data(), pd);
+        auto vr = rotate_150(v);
+        std::memcpy(A0.data() + a * pd, v.data(), pd * sizeof(float));
+        std::memcpy(At.data() + a * pd, vr.data(), pd * sizeof(float));
+    }
+
+    rmr_procrustes_report pr = rmr_procrustes_align(pctx, A0.data(), At.data(), n_anc, 0.25f);
+    assert(pr.rc == 0);
+    assert(std::fabs(pr.det_q - 1.0f) < 1e-3f);
+    assert(pr.ortho_err < 1e-3f);
+    assert(pr.eps_proc < 1e-3f);
+    assert(!pr.needs_rebuild);
+
+    // After Procrustes (ZERO re-encoding of stored keys!): recall recovers to 100%!
+    int hits_after = 0;
+    for (int32_t m = 0; m < n_mem; ++m) {
+        auto drifted = rotate_150(orig_keys[m]);
+        rmr_query_result qr = rmr_retrieve(pctx, drifted.data(), p_ctx_vec.data(), 1);
+        if (qr.n_hits > 0 && qr.hits[0].slot_id == slot_ids[m] && qr.hits[0].similarity > 0.99f) {
+            ++hits_after;
+        }
+        rmr_free_result(&qr);
+    }
+    std::printf("[Test 7] Procrustes SO(32) 1.50 rad drift: Top-1 recall %d/%d -> %d/%d (det=%.4f, ortho_err=%.2e, eps_proc=%.2e)\n",
+                hits_before, n_mem, hits_after, n_mem, pr.det_q, pr.ortho_err, pr.eps_proc);
+    assert(hits_before < n_mem);
+    assert(hits_after == n_mem);
+
+    rmr_close(pctx);
+    std::printf("ALL librmr TESTS (SUBSYSTEM I + SUBSYSTEM II + PROCRUSTES SO(d)) PASSED!\n");
     return 0;
 }

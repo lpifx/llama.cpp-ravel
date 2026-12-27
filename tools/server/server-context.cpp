@@ -6551,10 +6551,12 @@ void server_routes::init_routes() {
         std::vector<raw_buffer> files;
         json body = json::parse(req.body);
 
-        // RMR-0.4 online VSA + CBR retrieval injection (Phase 1 zero-retrain loop)
+        // RMR-0.4 online VSA + CBR retrieval injection (Phase 1 text CBR + Phase 2 live hidden-state sentinel bridge)
         const bool rmr_inject = json_value(body, "rmr_inject", true);
+        const float rmr_bridge_gamma = body.value("rmr_bridge_gamma", 0.0f);
+        const int32_t rmr_bridge_layer_req = body.value("rmr_bridge_layer", -1);
         const std::string rmr_ctx_tag = json_value(body, "rmr_context", std::string("default"));
-        if (rmr_inject && body.contains("messages") && body["messages"].is_array()) {
+        if ((rmr_inject || std::fabs(rmr_bridge_gamma) > 1e-6f) && body.contains("messages") && body["messages"].is_array()) {
             std::string last_user_text;
             for (auto it = body["messages"].rbegin(); it != body["messages"].rend(); ++it) {
                 if (it->is_object() && json_value(*it, "role", std::string()) == "user") {
@@ -6571,15 +6573,59 @@ void server_routes::init_routes() {
                     rmr_encode_text_vec(last_user_text.c_str(), q_sem.data(), dim);
                     rmr_encode_text_vec(rmr_ctx_tag.c_str(), q_ctx.data(), dim);
                     rmr_query_result qres = rmr_retrieve(rmr, q_sem.data(), q_ctx.data(), 4);
-                    std::string injected;
-                    if (qres.cbr_context && qres.cbr_context[0] != '\0') {
-                        injected += qres.cbr_context;
+
+                    // Phase 2 Live Hidden-State Sentinel Bridge (Sec 3.2 & 9.2):
+                    // h' = h + tanh(gamma) * W_o v_t ; strictly 0 when gamma==0 or empty/need_verify (Null Slot)
+                    if (std::fabs(rmr_bridge_gamma) > 1e-6f) {
+                        const llama_model * model = ctx_server.model_tgt;
+                        llama_context * lctx = ctx_server.get_ctx_tgt();
+                        if (model && lctx) {
+                            const int32_t n_embd = llama_model_n_embd(model);
+                            const int32_t n_layer = llama_model_n_layer(model);
+                            int32_t bl = (rmr_bridge_layer_req >= 1) ? rmr_bridge_layer_req : std::max<int32_t>(1, n_layer / 2);
+                            bl = std::max<int32_t>(1, std::min<int32_t>(bl, n_layer - 1));
+                            if (qres.n_hits > 0 && !qres.need_verify && qres.v_out != nullptr) {
+                                std::vector<float> proj(n_embd, 0.0f);
+                                double sq = 0.0;
+                                for (int32_t i = 0; i < n_embd; ++i) {
+                                    // Deterministic orthogonal Hadamard-sign block projection W_o * v_out
+                                    float sign = (((i / dim) + i) & 1) ? -1.0f : 1.0f;
+                                    proj[i] = sign * qres.v_out[i % dim];
+                                    sq += (double) proj[i] * (double) proj[i];
+                                }
+                                float rms = (float) std::sqrt(sq / (double) std::max<int32_t>(1, n_embd) + 1e-8);
+                                float gate = std::tanh(rmr_bridge_gamma);
+                                for (int32_t i = 0; i < n_embd; ++i) {
+                                    proj[i] = (proj[i] / rms) * gate;
+                                }
+                                const int32_t n_cvec_layers = std::max<int32_t>(1, n_layer - 1);
+                                std::vector<float> buf((size_t) n_embd * (size_t) n_cvec_layers, 0.0f);
+                                for (int32_t l = 0; l < n_cvec_layers; ++l) {
+                                    std::memcpy(buf.data() + (size_t) l * n_embd, proj.data(), (size_t) n_embd * sizeof(float));
+                                }
+#if !defined(_WIN32)
+                                setenv("LLAMA_RAVEL_NAIVE_CVEC", "0", 1);
+                                setenv("LLAMA_RAVEL_STEER_MODE", "dual_stream_uncapped", 1);
+#endif
+                                llama_set_adapter_cvec(lctx, buf.data(), buf.size(), n_embd, bl, bl);
+                            } else {
+                                // Null Slot / Beta-Bernoulli NEED_VERIFY -> exact zero injection
+                                llama_set_adapter_cvec(lctx, nullptr, 0, n_embd, bl, bl);
+                            }
+                        }
                     }
-                    if (qres.need_verify && json_value(body, "rmr_warn_verify", false)) {
-                        injected += "\n[RMR-0.4 NEED_VERIFY] Memory uncertainty is high (sigma=" +
-                                    std::to_string(qres.weighted_sigma) + ", max_sim=" +
-                                    std::to_string(qres.max_sim) +
-                                    "). Verify against source code or tests before asserting.\n";
+
+                    std::string injected;
+                    if (rmr_inject) {
+                        if (qres.cbr_context && qres.cbr_context[0] != '\0') {
+                            injected += qres.cbr_context;
+                        }
+                        if (qres.need_verify && json_value(body, "rmr_warn_verify", false)) {
+                            injected += "\n[RMR-0.4 NEED_VERIFY] Memory uncertainty is high (sigma=" +
+                                        std::to_string(qres.weighted_sigma) + ", max_sim=" +
+                                        std::to_string(qres.max_sim) +
+                                        "). Verify against source code or tests before asserting.\n";
+                        }
                     }
                     rmr_free_result(&qres);
                     if (!injected.empty()) {
@@ -7174,6 +7220,33 @@ void server_routes::init_routes() {
         rmr_event ev {};
         ev.authority = auth;
 
+        if (action == "subsys1_step") {
+            const int32_t slot_id = body.value("slot_id", 0);
+            const float w_route   = body.value("routing_weight", 1.0f);
+            const float L_o       = body.value("smoothness_L_o", 1.0f);
+            const float u_delta   = body.value("utility_delta", 0.0f);
+            std::vector<float> g_cur(dim, 0.0f), g_ret(dim, 0.0f);
+            if (body.contains("g_current") && body["g_current"].is_array()) {
+                for (size_t i = 0; i < std::min<size_t>(dim, body["g_current"].size()); ++i) g_cur[i] = body["g_current"][i].get<float>();
+            }
+            bool has_ret = body.contains("g_retention") && body["g_retention"].is_array() && !body["g_retention"].empty();
+            if (has_ret) {
+                for (size_t i = 0; i < std::min<size_t>(dim, body["g_retention"].size()); ++i) g_ret[i] = body["g_retention"][i].get<float>();
+            }
+            rmr_subsys1_report rep = rmr_subsystem1_step(rmr, slot_id, g_cur.data(), has_ret ? g_ret.data() : nullptr, w_route, L_o, u_delta, auth);
+            res->ok(json {
+                { "ok", rep.rc >= 0 },
+                { "rc", rep.rc },
+                { "slot_id", rep.slot_id },
+                { "protection_P_i", rep.protection_P_i },
+                { "plasticity_p_i", rep.plasticity_p_i },
+                { "chi_before", rep.chi_before },
+                { "chi_after", rep.chi_after },
+                { "second_order_bound", rep.second_order_bound },
+                { "new_epoch", rep.new_epoch },
+            });
+            return res;
+        }
         if (action == "correct") {
             ev.type = RMR_EVENT_CORRECTION;
             ev.slot_id = body.value("slot_id", -1);

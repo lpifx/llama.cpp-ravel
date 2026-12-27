@@ -130,6 +130,8 @@ struct RmrSnapshot {
     float d_max = 0.0f;
     float total_events = 1.0f;
     std::vector<StagingEntry> staging;
+    bool has_procrustes = false;
+    std::vector<float> procrustes_q; // Row-major [dim * dim] Q* in SO(d) (Proposition 1)
 };
 
 struct SnapHeader {
@@ -922,8 +924,22 @@ rmr_query_result rmr_retrieve(rmr_ctx * ctx, const float * q_sem, const float * 
     if (top_k <= 0) top_k = 4;
     if (top_k > RMR_MAX_TOP_K) top_k = RMR_MAX_TOP_K;
 
+    std::vector<float> q_sem_eff(q_sem, q_sem + d);
+    // Proposition 1: Zero-reencoding anchor Procrustes rotation q_tilde = q_t * Q* in SO(d)
+    if (snap->has_procrustes && static_cast<int32_t>(snap->procrustes_q.size()) == d * d) {
+        std::vector<float> q_rot(d, 0.0f);
+        for (int32_t i = 0; i < d; ++i) {
+            const float qi = q_sem_eff[i];
+            const float * qrow = snap->procrustes_q.data() + static_cast<size_t>(i) * d;
+            for (int32_t j = 0; j < d; ++j) {
+                q_rot[j] += qi * qrow[j];
+            }
+        }
+        q_sem_eff.swap(q_rot);
+    }
+
     std::vector<float> q_bind(d, 0.0f);
-    rmr_vsa_bind(q_sem, q_ctx, q_bind.data(), d);
+    rmr_vsa_bind(q_sem_eff.data(), q_ctx, q_bind.data(), d);
 
     // 1-Hop direct VSA similarity scoring
     struct Cand {
@@ -1169,6 +1185,313 @@ int32_t rmr_rollback_to_epoch(rmr_ctx * ctx, uint64_t target_epoch) {
 
     sync_mmap_snapshot(ctx, *rebuilt);
     std::atomic_store(&ctx->current_snap, std::shared_ptr<const RmrSnapshot>(rebuilt));
+    return 0;
+}
+
+rmr_subsys1_report rmr_subsystem1_step(
+        rmr_ctx * ctx,
+        int32_t slot_id,
+        const float * g_current,
+        const float * g_retention,
+        float routing_weight_w,
+        float smoothness_L_o,
+        float utility_delta,
+        rmr_authority_level authority) {
+    rmr_subsys1_report rep {};
+    rep.slot_id = slot_id;
+    rep.rc = -1;
+    if (!ctx || !g_current) return rep;
+
+    std::lock_guard<std::mutex> lk(ctx->write_mtx);
+    auto old_snap = std::atomic_load(&ctx->current_snap);
+    const int32_t d = old_snap->dim;
+    if (slot_id < 0 || slot_id >= static_cast<int32_t>(old_snap->slots.size()) || !old_snap->slots[slot_id].active) {
+        return rep;
+    }
+    const auto & s_old = old_snap->slots[slot_id];
+    if (authority == RMR_AUTH_L2_MODEL && s_old.authority == RMR_AUTH_L0_VERIFIER) {
+        rep.rc = -2;
+        return rep;
+    }
+
+    rep.protection_P_i = s_old.protection();
+    rep.plasticity_p_i = 1.0f - rep.protection_P_i;
+    rep.grad_norm_before = norm_vec(g_current, d);
+
+    std::vector<float> g_proj(g_current, g_current + d);
+    if (g_retention) {
+        rep.chi_before = dot_vec(g_current, g_retention, d);
+        if (rep.chi_before < 0.0f) {
+            // Theorem 2: First-order orthogonal gradient projection eliminates chi < 0
+            float ret_n2 = dot_vec(g_retention, g_retention, d) + kEps;
+            float coeff = rep.chi_before / ret_n2;
+            for (int32_t i = 0; i < d; ++i) {
+                g_proj[i] -= coeff * g_retention[i];
+            }
+        }
+        rep.chi_after = dot_vec(g_proj.data(), g_retention, d);
+    }
+    rep.grad_norm_after = norm_vec(g_proj.data(), d);
+
+    float eta = clampf(ctx->cfg.subsys1_lr, 1e-4f, 0.5f);
+    float w = clampf(routing_weight_w, 0.0f, 1.0f);
+    float Lo = std::max(0.0f, smoothness_L_o);
+    float step = eta * rep.plasticity_p_i * w;
+    rep.second_order_bound = 0.5f * Lo * step * step * rep.grad_norm_after * rep.grad_norm_after;
+
+    // Apply via copy-on-write MVCC + WAL commit
+    auto next_snap = std::make_shared<RmrSnapshot>(*old_snap);
+    next_snap->epoch += 1;
+    next_snap->total_events += 1.0f;
+    auto & s = next_snap->slots[slot_id];
+    for (int32_t i = 0; i < d; ++i) {
+        s.v_val[i] -= step * g_proj[i];
+    }
+    if (utility_delta != 0.0f) {
+        s.utility = clampf(0.85f * s.utility + 0.15f * clampf(utility_delta, -1.0f, 1.0f), 0.0f, 1.0f);
+        if (utility_delta > 0.0f) s.alpha += 0.5f;
+        else s.beta += 0.5f;
+    }
+    s.last_epoch = next_snap->epoch;
+    s.ver += 1;
+
+    rmr_event ev {};
+    ev.type = RMR_EVENT_SUBSYS1_STEP;
+    ev.authority = authority;
+    ev.slot_id = slot_id;
+    ev.v_val = g_current;
+    ev.v_ret_grad = g_retention;
+    ev.utility_delta = utility_delta;
+    append_wal_record(ctx, next_snap->epoch, &ev);
+    sync_mmap_snapshot(ctx, *next_snap);
+    std::atomic_store(&ctx->current_snap, std::shared_ptr<const RmrSnapshot>(next_snap));
+
+    rep.rc = slot_id;
+    rep.new_epoch = next_snap->epoch;
+    return rep;
+}
+
+static double matrix_det_double(std::vector<double> A, int32_t n) {
+    double det = 1.0;
+    for (int32_t i = 0; i < n; ++i) {
+        int32_t piv = i;
+        double max_v = std::fabs(A[static_cast<size_t>(i) * n + i]);
+        for (int32_t r = i + 1; r < n; ++r) {
+            double v = std::fabs(A[static_cast<size_t>(r) * n + i]);
+            if (v > max_v) { max_v = v; piv = r; }
+        }
+        if (max_v < 1e-12) return 0.0;
+        if (piv != i) {
+            for (int32_t c = i; c < n; ++c) {
+                std::swap(A[static_cast<size_t>(i) * n + c], A[static_cast<size_t>(piv) * n + c]);
+            }
+            det = -det;
+        }
+        double diag = A[static_cast<size_t>(i) * n + i];
+        det *= diag;
+        for (int32_t r = i + 1; r < n; ++r) {
+            double f = A[static_cast<size_t>(r) * n + i] / diag;
+            for (int32_t c = i + 1; c < n; ++c) {
+                A[static_cast<size_t>(r) * n + c] -= f * A[static_cast<size_t>(i) * n + c];
+            }
+        }
+    }
+    return det;
+}
+
+rmr_procrustes_report rmr_procrustes_align(
+        rmr_ctx * ctx,
+        const float * anchors_A0,
+        const float * anchors_At,
+        int32_t n_anchors,
+        float tau_rebuild) {
+    rmr_procrustes_report rep {};
+    rep.rc = -1;
+    if (!ctx || !anchors_A0 || !anchors_At || n_anchors <= 0) return rep;
+
+    std::lock_guard<std::mutex> lk(ctx->write_mtx);
+    auto old_snap = std::atomic_load(&ctx->current_snap);
+    const int32_t d = old_snap->dim;
+    rep.dim = d;
+    rep.n_anchors = n_anchors;
+
+    // 1. Cross-covariance M = A_t^T * A_0 in double precision [d x d]
+    std::vector<double> B(static_cast<size_t>(d) * d, 0.0);
+    for (int32_t k = 0; k < n_anchors; ++k) {
+        const float * at = anchors_At + static_cast<size_t>(k) * d;
+        const float * a0 = anchors_A0 + static_cast<size_t>(k) * d;
+        for (int32_t i = 0; i < d; ++i) {
+            const double ati = static_cast<double>(at[i]);
+            double * brow = B.data() + static_cast<size_t>(i) * d;
+            for (int32_t j = 0; j < d; ++j) {
+                brow[j] += ati * static_cast<double>(a0[j]);
+            }
+        }
+    }
+
+    // 2. Zero-dependency One-Sided Jacobi SVD: M = U * Sigma * V^T
+    std::vector<double> V(static_cast<size_t>(d) * d, 0.0);
+    for (int32_t i = 0; i < d; ++i) V[static_cast<size_t>(i) * d + i] = 1.0;
+
+    const int max_sweeps = 24;
+    for (int sweep = 0; sweep < max_sweeps; ++sweep) {
+        bool converged = true;
+        for (int32_t p = 0; p < d - 1; ++p) {
+            for (int32_t q = p + 1; q < d; ++q) {
+                double app = 0.0, aqq = 0.0, apq = 0.0;
+                for (int32_t r = 0; r < d; ++r) {
+                    double bp = B[static_cast<size_t>(r) * d + p];
+                    double bq = B[static_cast<size_t>(r) * d + q];
+                    app += bp * bp;
+                    aqq += bq * bq;
+                    apq += bp * bq;
+                }
+                if (std::fabs(apq) <= 1e-12 * std::sqrt(app * aqq + 1e-30)) continue;
+                converged = false;
+                double tau = (aqq - app) / (2.0 * apq);
+                double t = (tau >= 0.0 ? 1.0 : -1.0) / (std::fabs(tau) + std::sqrt(1.0 + tau * tau));
+                double c = 1.0 / std::sqrt(1.0 + t * t);
+                double s = t * c;
+                for (int32_t r = 0; r < d; ++r) {
+                    double bp = B[static_cast<size_t>(r) * d + p];
+                    double bq = B[static_cast<size_t>(r) * d + q];
+                    B[static_cast<size_t>(r) * d + p] = c * bp - s * bq;
+                    B[static_cast<size_t>(r) * d + q] = s * bp + c * bq;
+
+                    double vp = V[static_cast<size_t>(r) * d + p];
+                    double vq = V[static_cast<size_t>(r) * d + q];
+                    V[static_cast<size_t>(r) * d + p] = c * vp - s * vq;
+                    V[static_cast<size_t>(r) * d + q] = s * vp + c * vq;
+                }
+            }
+        }
+        if (converged) break;
+    }
+
+    // 3. Extract singular values & sort columns descending so smallest sigma is at index d-1
+    std::vector<double> sig(d, 0.0);
+    std::vector<int32_t> order(d);
+    for (int32_t j = 0; j < d; ++j) {
+        double n2 = 0.0;
+        for (int32_t r = 0; r < d; ++r) {
+            double v = B[static_cast<size_t>(r) * d + j];
+            n2 += v * v;
+        }
+        sig[j] = std::sqrt(n2);
+        order[j] = j;
+    }
+    std::sort(order.begin(), order.end(), [&](int32_t a, int32_t b) { return sig[a] > sig[b]; });
+
+    std::vector<double> U(static_cast<size_t>(d) * d, 0.0);
+    std::vector<double> Vs(static_cast<size_t>(d) * d, 0.0);
+    for (int32_t j = 0; j < d; ++j) {
+        int32_t src_j = order[j];
+        for (int32_t r = 0; r < d; ++r) {
+            Vs[static_cast<size_t>(r) * d + j] = V[static_cast<size_t>(r) * d + src_j];
+        }
+        if (sig[src_j] > 1e-10) {
+            double inv = 1.0 / sig[src_j];
+            for (int32_t r = 0; r < d; ++r) {
+                U[static_cast<size_t>(r) * d + j] = B[static_cast<size_t>(r) * d + src_j] * inv;
+            }
+        } else {
+            // Complete orthonormal basis for rank-deficient anchor sets
+            for (int32_t e = 0; e < d; ++e) {
+                std::vector<double> cand(d, 0.0);
+                cand[e] = 1.0;
+                for (int32_t prev = 0; prev < j; ++prev) {
+                    double dp = 0.0;
+                    for (int32_t r = 0; r < d; ++r) dp += cand[r] * U[static_cast<size_t>(r) * d + prev];
+                    for (int32_t r = 0; r < d; ++r) cand[r] -= dp * U[static_cast<size_t>(r) * d + prev];
+                }
+                double cn = 0.0;
+                for (int32_t r = 0; r < d; ++r) cn += cand[r] * cand[r];
+                if (cn > 1e-8) {
+                    double inv = 1.0 / std::sqrt(cn);
+                    for (int32_t r = 0; r < d; ++r) U[static_cast<size_t>(r) * d + j] = cand[r] * inv;
+                    break;
+                }
+            }
+        }
+    }
+
+    auto build_q = [&](double last_sign) {
+        std::vector<double> Q(static_cast<size_t>(d) * d, 0.0);
+        for (int32_t i = 0; i < d; ++i) {
+            for (int32_t j = 0; j < d; ++j) {
+                double s = 0.0;
+                for (int32_t k = 0; k < d; ++k) {
+                    double sk = (k == d - 1) ? last_sign : 1.0;
+                    s += U[static_cast<size_t>(i) * d + k] * sk * Vs[static_cast<size_t>(j) * d + k];
+                }
+                Q[static_cast<size_t>(i) * d + j] = s;
+            }
+        }
+        return Q;
+    };
+
+    // 4. Determinant correction to guarantee pure rotation Q* in SO(d) (Proposition 1)
+    std::vector<double> Q = build_q(1.0);
+    double det_q = matrix_det_double(Q, d);
+    if (det_q < 0.0) {
+        Q = build_q(-1.0);
+        det_q = matrix_det_double(Q, d);
+    }
+
+    // 5. Measure orthogonality error ||Q^T Q - I||_F and non-orthogonal residual eps_proc
+    double ortho_sq = 0.0;
+    for (int32_t i = 0; i < d; ++i) {
+        for (int32_t j = 0; j < d; ++j) {
+            double s = 0.0;
+            for (int32_t r = 0; r < d; ++r) {
+                s += Q[static_cast<size_t>(r) * d + i] * Q[static_cast<size_t>(r) * d + j];
+            }
+            double target = (i == j) ? 1.0 : 0.0;
+            ortho_sq += (s - target) * (s - target);
+        }
+    }
+
+    double res_sq = 0.0, a0_sq = 0.0;
+    for (int32_t k = 0; k < n_anchors; ++k) {
+        const float * at = anchors_At + static_cast<size_t>(k) * d;
+        const float * a0 = anchors_A0 + static_cast<size_t>(k) * d;
+        for (int32_t j = 0; j < d; ++j) {
+            double pred = 0.0;
+            for (int32_t i = 0; i < d; ++i) {
+                pred += static_cast<double>(at[i]) * Q[static_cast<size_t>(i) * d + j];
+            }
+            double diff = pred - static_cast<double>(a0[j]);
+            res_sq += diff * diff;
+            a0_sq += static_cast<double>(a0[j]) * static_cast<double>(a0[j]);
+        }
+    }
+
+    rep.det_q = static_cast<float>(det_q);
+    rep.ortho_err = static_cast<float>(std::sqrt(ortho_sq));
+    rep.eps_proc = static_cast<float>(std::sqrt(res_sq) / (std::sqrt(a0_sq) + 1e-8));
+    rep.needs_rebuild = (tau_rebuild > 0.0f && rep.eps_proc > tau_rebuild);
+    rep.rc = 0;
+
+    // Install Q* on MVCC snapshot atomically
+    auto next_snap = std::make_shared<RmrSnapshot>(*old_snap);
+    next_snap->has_procrustes = true;
+    next_snap->procrustes_q.resize(static_cast<size_t>(d) * d);
+    for (size_t idx = 0; idx < Q.size(); ++idx) {
+        next_snap->procrustes_q[idx] = static_cast<float>(Q[idx]);
+    }
+    std::atomic_store(&ctx->current_snap, std::shared_ptr<const RmrSnapshot>(next_snap));
+    rep.active = true;
+    return rep;
+}
+
+int32_t rmr_procrustes_reset(rmr_ctx * ctx) {
+    if (!ctx) return -1;
+    std::lock_guard<std::mutex> lk(ctx->write_mtx);
+    auto old_snap = std::atomic_load(&ctx->current_snap);
+    auto next_snap = std::make_shared<RmrSnapshot>(*old_snap);
+    next_snap->has_procrustes = false;
+    next_snap->procrustes_q.clear();
+    std::atomic_store(&ctx->current_snap, std::shared_ptr<const RmrSnapshot>(next_snap));
     return 0;
 }
 

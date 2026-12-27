@@ -141,6 +141,55 @@ void rmr_vsa_unbind(const float * bind, const float * ctx, float * out_sem, int3
 /* Deterministic lightweight text -> FHRR unit-phasor encoder (zero external deps) */
 void rmr_encode_text_vec(const char * text, float * out_vec, int32_t dim);
 
+/* Subsystem I (Theorem 1 + Theorem 2) auditable constrained update report */
+typedef struct rmr_subsys1_report {
+    int32_t slot_id;
+    int32_t rc;                 /* >=0 success, -1 invalid, -2 L2 blocked by L0 */
+    float   protection_P_i;     /* Modification protection P_i in (0,1) */
+    float   plasticity_p_i;     /* p_i = 1 - P_i */
+    float   chi_before;         /* g_current^T g_retention before Theorem 2 projection */
+    float   chi_after;          /* g_proj^T g_retention after Theorem 2 projection (~0 when chi_before < 0) */
+    float   grad_norm_before;   /* ||g_current||_2 */
+    float   grad_norm_after;    /* ||g_proj||_2 */
+    float   second_order_bound; /* (L_o / 2) * eta^2 * p_i^2 * w_i^2 * ||g_proj||^2 (Theorem 2) */
+    uint64_t new_epoch;
+} rmr_subsys1_report;
+
+/* Proposition 1 (Anchor Orthogonal Procrustes Alignment in SO(d)) report */
+typedef struct rmr_procrustes_report {
+    int32_t rc;                 /* 0 success, <0 error */
+    int32_t dim;
+    int32_t n_anchors;
+    float   det_q;              /* Must be +1.0 (pure rotation in SO(d), det-corrected) */
+    float   ortho_err;          /* ||Q^T Q - I||_F */
+    float   eps_proc;           /* Relative non-orthogonal residual ||A_t Q* - A_0||_F / ||A_0||_F */
+    bool    needs_rebuild;      /* True iff eps_proc > tau_rebuild */
+    bool    active;             /* True iff Q* was installed on MVCC snapshot */
+} rmr_procrustes_report;
+
+/* Auditable Subsystem I step (Theorem 1 + Theorem 2) */
+rmr_subsys1_report rmr_subsystem1_step(
+    rmr_ctx * ctx,
+    int32_t slot_id,
+    const float * g_current,
+    const float * g_retention,
+    float routing_weight_w,
+    float smoothness_L_o,
+    float utility_delta,
+    rmr_authority_level authority);
+
+/* Proposition 1: Compute SO(d) Procrustes rotation Q* from m anchor pairs A_0, A_t [m * dim]
+ * and install Q* atomically on the MVCC snapshot so future rmr_retrieve queries apply q_tilde = q * Q* */
+rmr_procrustes_report rmr_procrustes_align(
+    rmr_ctx * ctx,
+    const float * anchors_A0,
+    const float * anchors_At,
+    int32_t n_anchors,
+    float tau_rebuild);
+
+/* Clear active Procrustes alignment matrix Q* back to identity */
+int32_t rmr_procrustes_reset(rmr_ctx * ctx);
+
 /* Runtime telemetry */
 rmr_stats rmr_get_stats(rmr_ctx * ctx);
 
