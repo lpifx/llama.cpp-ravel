@@ -359,6 +359,7 @@ struct llama_layer {
     struct ggml_tensor * ffn_gate     = nullptr; // w1
     struct ggml_tensor * ffn_down     = nullptr; // w2
     struct ggml_tensor * ffn_up       = nullptr; // w3
+    struct ggml_tensor * ffn_bb       = nullptr; // RAVEL blackboard FiLM gate projection [bb_dim, n_ff]
     struct ggml_tensor * ffn_gate_enc = nullptr;
     struct ggml_tensor * ffn_down_enc = nullptr;
     struct ggml_tensor * ffn_up_enc   = nullptr;
@@ -873,6 +874,21 @@ struct llama_model {
 
     // hrm-text initial low-cycle state
     struct ggml_tensor * hrm_z_l_init = nullptr;
+
+    // RAVEL-Blackboard v0.8 native model-level tensors (Blackboard + EMA Slot + RMR Bridge)
+    struct ggml_tensor * ravel_round_emb  = nullptr; // [bb_dim, n_rounds]
+    struct ggml_tensor * ravel_bb_update  = nullptr; // [n_embd, bb_dim]
+    struct ggml_tensor * ravel_bb_norm    = nullptr; // [bb_dim]
+    struct ggml_tensor * ravel_ema_proj   = nullptr; // [ema_scales, n_embd]
+    struct ggml_tensor * ravel_rmr_bridge = nullptr; // [rmr_dim, n_embd]
+    struct ggml_tensor * ravel_rmr_gamma  = nullptr; // [1]
+
+    // Per-sequence sparse EMA slot cache for O(1) incremental RAVEL EMA slot decoding
+    struct ravel_ema_seq_state {
+        std::unordered_map<int32_t, int32_t>            last_pos;
+        std::unordered_map<int32_t, std::vector<float>> slot_q;
+    };
+    mutable std::unordered_map<int32_t, ravel_ema_seq_state> ravel_ema_states;
 
     // metis16 hyper-connection stream embeddings, depth memory and continuation head
     struct ggml_tensor * stream_embd             = nullptr;

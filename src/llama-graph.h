@@ -204,6 +204,25 @@ public:
     const llama_rope_section_order rope_section_order = LLAMA_ROPE_SECTION_ORDER_TYXZ;
 };
 
+// RAVEL-Blackboard parameter-free causal EMA Slot Encoding input (matches ema_slot_encoder.py bit-for-bit)
+class llm_graph_input_ravel_ema : public llm_graph_input_i {
+public:
+    llm_graph_input_ravel_ema(const llama_model * model, uint32_t n_scales, float h_min, float h_max)
+        : model(model), n_scales(n_scales), h_min(h_min), h_max(h_max) {}
+    virtual ~llm_graph_input_ravel_ema() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * ema_feats = nullptr; // F32 [n_scales, n_tokens]
+
+    const llama_model * model = nullptr;
+    const uint32_t n_scales = 0;
+    const float h_min = 2.0f;
+    const float h_max = 1000.0f;
+};
+
 // temperature tuning, used by llama4
 class llm_graph_input_attn_temp : public llm_graph_input_i {
 public:
@@ -1371,6 +1390,9 @@ struct llm_graph_context {
     ggml_tensor * build_inp_embd_state(llm_graph_input_embd_h * inp, int64_t n_embd_state) const;
 
     ggml_tensor * build_inp_pos() const;
+
+    // RAVEL-Blackboard causal EMA Slot Encoding input tensor [n_scales, n_tokens]
+    ggml_tensor * build_inp_ravel_ema() const;
 
     // applies the RoPE of layer il, cur is returned as is if the layer has none
     ggml_tensor * build_rope(ggml_tensor * cur, ggml_tensor * pos, int il) const;

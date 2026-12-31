@@ -448,12 +448,16 @@ enum llm_kv {
 
     LLM_KV_WKV_HEAD_SIZE,
 
-    // RAVEL-Blackboard / KVM r_opt / RMR-0.4 / Ledger / Folio metadata keys (v0.7)
+    // RAVEL-Blackboard / KVM r_opt / RMR-0.4 / Ledger / Folio metadata keys (v0.7+)
     LLM_KV_RAVEL_LOOP_STEPS,
     LLM_KV_RAVEL_BLACKBOARD_DIM,
     LLM_KV_RAVEL_REV_ALPHA,
     LLM_KV_RAVEL_REV_GAMMA,
     LLM_KV_RAVEL_USE_KQ_NORM,
+    LLM_KV_RAVEL_EMA_SCALES,
+    LLM_KV_RAVEL_EMA_H_MIN,
+    LLM_KV_RAVEL_EMA_H_MAX,
+    LLM_KV_RAVEL_RMR_DIM,
     LLM_KV_KVM_WINDOW_SIZE,
     LLM_KV_KVM_SINK_TOKENS,
     LLM_KV_RMR_BRIDGE_LAYER,
@@ -1006,6 +1010,14 @@ enum llm_tensor {
     LLM_TENSOR_ATTN_V_GATE,
     LLM_TENSOR_ATTN_V_EXPS,
     LLM_TENSOR_OUTPUT_LEXICAL, // Clef: Maps to the same tensor as LLM_TENSOR_OUTPUT but uses GET_ROWS operation
+    // RAVEL-Blackboard native tensors (v0.8 parity)
+    LLM_TENSOR_RAVEL_ROUND_EMBD,
+    LLM_TENSOR_RAVEL_BB_UPDATE,
+    LLM_TENSOR_RAVEL_BB_NORM,
+    LLM_TENSOR_RAVEL_FFN_BB,
+    LLM_TENSOR_RAVEL_EMA_PROJ,
+    LLM_TENSOR_RAVEL_RMR_PROJ,
+    LLM_TENSOR_RAVEL_RMR_GAMMA,
 };
 
 

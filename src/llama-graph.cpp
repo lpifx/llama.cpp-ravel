@@ -306,6 +306,65 @@ bool llm_graph_input_pos::can_reuse(const llm_graph_params & params) {
     return res;
 }
 
+void llm_graph_input_ravel_ema::set_input(const llama_ubatch * ubatch) {
+    if (!ema_feats || !model || n_scales == 0) {
+        return;
+    }
+    const int64_t n_tokens = ubatch->n_tokens;
+    std::vector<float> data((size_t) n_scales * (size_t) n_tokens, 0.0f);
+
+    if (ubatch->token) {
+        // Compute exact transcendental log-betas matching EmaSlotEncoder (ema_slot_encoder.py):
+        // half_lives = logspace(log10(h_min), log10(h_max), N) in float64; log_betas = -ln(2) / half_lives
+        std::vector<double> log_betas(n_scales);
+        const double lmin = std::log10((double) std::max(1e-6f, h_min));
+        const double lmax = std::log10((double) std::max(h_min, h_max));
+        const double ln2  = std::log(2.0);
+        for (uint32_t k = 0; k < n_scales; ++k) {
+            const double frac = (n_scales > 1) ? ((double) k / (double) (n_scales - 1)) : 0.0;
+            const double hk   = std::pow(10.0, lmin + frac * (lmax - lmin));
+            // Match float32 beta precision of EmaSlotEncoder(use_fp64_state=False)
+            const float bk    = (float) std::exp(-ln2 / hk);
+            log_betas[k]      = (double) std::log(bk);
+        }
+
+        for (int64_t i = 0; i < n_tokens; ++i) {
+            const int32_t tok = (int32_t) ubatch->token[i];
+            const int32_t pos = ubatch->pos ? (int32_t) ubatch->pos[i] : (int32_t) i;
+            const int32_t sid = (ubatch->seq_id && ubatch->seq_id[i]) ? (int32_t) ubatch->seq_id[i][0] : 0;
+
+            auto & st = model->ravel_ema_states[sid];
+            if (pos <= 0) {
+                st.last_pos.clear();
+                st.slot_q.clear();
+            }
+
+            auto it_pos = st.last_pos.find(tok);
+            auto & q_vec = st.slot_q[tok];
+            if (q_vec.size() != n_scales) {
+                q_vec.assign(n_scales, 0.0f);
+            }
+
+            const bool seen = (it_pos != st.last_pos.end() && pos > it_pos->second);
+            const float dt  = seen ? (float) (pos - it_pos->second) : 0.0f;
+            float * out_row = data.data() + (size_t) i * (size_t) n_scales;
+
+            for (uint32_t k = 0; k < n_scales; ++k) {
+                const float decayed = seen ? (q_vec[k] * std::exp((float) log_betas[k] * dt)) : 0.0f;
+                out_row[k] = std::log1p(decayed);
+                q_vec[k]   = decayed + 1.0f;
+            }
+            st.last_pos[tok] = pos;
+        }
+    }
+
+    ggml_backend_tensor_set(ema_feats, data.data(), 0, data.size() * sizeof(float));
+}
+
+bool llm_graph_input_ravel_ema::can_reuse(const llm_graph_params & params) {
+    return ema_feats != nullptr && ema_feats->ne[1] == params.ubatch.n_tokens;
+}
+
 void llm_graph_input_attn_temp::set_input(const llama_ubatch * ubatch) {
     if (ubatch->pos && attn_scale) {
         const int64_t n_tokens = ubatch->n_tokens;
@@ -3151,6 +3210,22 @@ ggml_tensor * llm_graph_context::build_inp_pos() const {
     cur = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t)n_tokens*hparams.n_pos_per_embd());
     ggml_set_input(cur);
     cb(cur, "inp_pos", -1);
+
+    res->add_input(std::move(inp));
+
+    return cur;
+}
+
+ggml_tensor * llm_graph_context::build_inp_ravel_ema() const {
+    const uint32_t n_scales = hparams.ravel_ema_scales;
+    auto inp = std::make_unique<llm_graph_input_ravel_ema>(
+        &model, n_scales, hparams.ravel_ema_h_min, hparams.ravel_ema_h_max);
+
+    auto & cur = inp->ema_feats;
+
+    cur = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, (int64_t) n_scales, (int64_t) n_tokens);
+    ggml_set_input(cur);
+    cb(cur, "inp_ravel_ema", -1);
 
     res->add_input(std::move(inp));
 

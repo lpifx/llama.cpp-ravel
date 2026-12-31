@@ -1671,6 +1671,10 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_RAVEL_REV_ALPHA,         hparams.ravel_rev_alpha,      false);
     ml.get_key(LLM_KV_RAVEL_REV_GAMMA,         hparams.ravel_rev_gamma,      false);
     ml.get_key(LLM_KV_RAVEL_USE_KQ_NORM,       hparams.ravel_use_kq_norm,    false);
+    ml.get_key(LLM_KV_RAVEL_EMA_SCALES,        hparams.ravel_ema_scales,     false);
+    ml.get_key(LLM_KV_RAVEL_EMA_H_MIN,         hparams.ravel_ema_h_min,      false);
+    ml.get_key(LLM_KV_RAVEL_EMA_H_MAX,         hparams.ravel_ema_h_max,      false);
+    ml.get_key(LLM_KV_RAVEL_RMR_DIM,           hparams.ravel_rmr_dim,        false);
     ml.get_key(LLM_KV_KVM_WINDOW_SIZE,         hparams.kvm_window_size,      false);
     ml.get_key(LLM_KV_KVM_SINK_TOKENS,         hparams.kvm_sink_tokens,      false);
     ml.get_key(LLM_KV_RMR_BRIDGE_LAYER,        hparams.rmr_bridge_layer,     false);

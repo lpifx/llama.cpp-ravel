@@ -52,7 +52,7 @@ static rmr_ctx * server_get_rmr_ctx() {
     static std::shared_ptr<rmr_ctx> s_rmr = []() {
         const char * env_path = std::getenv("LLAMA_RMR_DB");
         std::string db_path = (env_path && env_path[0]) ? std::string(env_path)
-                                                        : std::string("/media/data/RMR-newAI/rmr_store/default_rmr");
+                                                        : std::string("./rmr_store/default_rmr");
         try {
             std::filesystem::path p(db_path);
             if (p.has_parent_path()) {

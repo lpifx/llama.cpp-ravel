@@ -449,6 +449,10 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_RAVEL_REV_ALPHA,      "ravel.rev_alpha"      },
     { LLM_KV_RAVEL_REV_GAMMA,      "ravel.rev_gamma"      },
     { LLM_KV_RAVEL_USE_KQ_NORM,    "ravel.use_kq_norm"    },
+    { LLM_KV_RAVEL_EMA_SCALES,     "ravel.ema_num_scales" },
+    { LLM_KV_RAVEL_EMA_H_MIN,      "ravel.ema_h_min"      },
+    { LLM_KV_RAVEL_EMA_H_MAX,      "ravel.ema_h_max"      },
+    { LLM_KV_RAVEL_RMR_DIM,        "ravel.rmr_dim"        },
     { LLM_KV_KVM_WINDOW_SIZE,      "kvm.window_size"      },
     { LLM_KV_KVM_SINK_TOKENS,      "kvm.sink_tokens"      },
     { LLM_KV_RMR_BRIDGE_LAYER,     "rmr.bridge_layer"     },
@@ -1002,6 +1006,13 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_ATTN_V_GATE,                            "blk.%d.attn_v_gate" },
     { LLM_TENSOR_ATTN_V_EXPS,                            "blk.%d.attn_v_exps" },
     { LLM_TENSOR_OUTPUT_LEXICAL,                         "output" },
+    { LLM_TENSOR_RAVEL_ROUND_EMBD,                       "ravel.round_emb" },
+    { LLM_TENSOR_RAVEL_BB_UPDATE,                        "ravel.bb_update" },
+    { LLM_TENSOR_RAVEL_BB_NORM,                          "ravel.bb_norm" },
+    { LLM_TENSOR_RAVEL_FFN_BB,                           "blk.%d.ffn_bb" },
+    { LLM_TENSOR_RAVEL_EMA_PROJ,                         "ravel.ema_proj" },
+    { LLM_TENSOR_RAVEL_RMR_PROJ,                         "ravel.rmr_bridge" },
+    { LLM_TENSOR_RAVEL_RMR_GAMMA,                        "ravel.rmr_gamma" },
 };
 
 // declare information about the model weight tensors:
@@ -1456,6 +1467,13 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_ATTN_V_GATE,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_ATTN_V_EXPS,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
     {LLM_TENSOR_OUTPUT_LEXICAL,             {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
+    {LLM_TENSOR_RAVEL_ROUND_EMBD,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_ADD}},
+    {LLM_TENSOR_RAVEL_BB_UPDATE,            {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_RAVEL_BB_NORM,              {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+    {LLM_TENSOR_RAVEL_FFN_BB,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_RAVEL_EMA_PROJ,             {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_RAVEL_RMR_PROJ,             {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_RAVEL_RMR_GAMMA,            {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
 };
 
 LLM_KV::LLM_KV(llm_arch arch, const char * suffix) : arch(arch), suffix(suffix) {}
